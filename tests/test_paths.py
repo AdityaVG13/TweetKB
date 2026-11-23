@@ -4,7 +4,14 @@ import subprocess
 from pathlib import Path
 
 from tweetkb.cli import main
-from tweetkb.release_audit import Violation, audit_repository, format_violations, scan_history, scan_paths
+from tweetkb.release_audit import (
+    Violation,
+    audit_repository,
+    format_violations,
+    scan_history,
+    scan_ignored_runtime_files,
+    scan_paths,
+)
 
 
 def test_compress_command_is_not_part_of_the_cli(capsys):
@@ -69,15 +76,43 @@ def test_release_audit_flags_tracked_runtime_data(tmp_path):
     assert [item.rule for item in violations] == ["tracked-runtime-artifact"]
 
 
+def test_release_audit_redacts_secret_values(tmp_path):
+    bad_file = tmp_path / "bad.py"
+    value = "not-a-real-secret-value"
+    bad_file.write_text("api_key" + ' = "' + value + '"\n')
+    violations = scan_paths(tmp_path, [Path("bad.py")], denylist=())
+    assert [item.rule for item in violations] == ["secret-assignment"]
+    assert value not in format_violations(violations)
+    assert "<redacted secret assignment>" in violations[0].snippet
+
+
+def test_strict_audit_flags_ignored_directories(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "test")
+    (repo / ".gitignore").write_text("sketches/\n")
+    sketch = repo / "sketches" / "mockup.html"
+    sketch.parent.mkdir()
+    sketch.write_text("private archive content")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-m", "ignore sketches")
+
+    violations = scan_ignored_runtime_files(repo)
+
+    assert any(item.path == "sketches" and item.rule == "ignored-runtime-artifact" for item in violations)
+
+
 def test_history_scan_flags_a_removed_home_path(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(repo, "init")
     _git(repo, "config", "user.email", "test@example.com")
     _git(repo, "config", "user.name", "test")
-    secret = repo / "docs" / "MINIMAX_MASTER_PROMPT.md"
+    secret = repo / "docs" / "PRIVATE_MASTER_PROMPT.md"
     secret.parent.mkdir()
-    secret.write_text("tools live at " + "/Users/" + "localname/AI/MiniMax/tools\n")
+    secret.write_text("tools live at " + "/Users/" + "localname/AI/example/tools\n")
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "add private prompt")
     secret.unlink()

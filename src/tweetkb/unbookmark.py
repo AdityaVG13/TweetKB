@@ -39,13 +39,22 @@ def mark_unbookmarked(store, status_id: str) -> None:
 
 
 def click_script(status_id: str) -> str:
+    if not status_id.isdigit():
+        raise ValueError(f"status id must be numeric: {status_id!r}")
     return f"""
 (() => {{
   const id = {status_id!r};
+  const matches = (href) => new RegExp('/status/' + id + '(?:/|$)').test(href || '');
   const articles = Array.from(document.querySelectorAll('article'));
-  const article = articles.find((node) =>
-    Array.from(node.querySelectorAll('a[href]')).some((a) => (a.getAttribute('href') || '').includes('/status/' + id))
-  );
+  // Match the post's own timestamp link. A quote-tweet body nested in the
+  // same article also carries /status/ links, so scanning every href can
+  // select an unrelated article and remove the wrong bookmark.
+  const article = articles.find((node) => {{
+    const time = node.querySelector('time');
+    const timeLink = time ? time.closest('a[href]') : null;
+    const own = timeLink ? (timeLink.getAttribute('href') || '') : '';
+    return matches(own) && !/\\/analytics(?:[?#]|$)/.test(own);
+  }});
   if (!article) return JSON.stringify({{ok: false, reason: 'not-visible'}});
   const btn = article.querySelector('[data-testid="removeBookmark"], [data-testid="bookmark"]');
   if (!btn) return JSON.stringify({{ok: false, reason: 'no-button'}});
@@ -63,9 +72,30 @@ def click_script(status_id: str) -> str:
 def unbookmark_on_x(status_id: str, *, browser_app: str = "Google Chrome") -> dict:
     import json
 
-    from .chrome_session import ChromeSessionError, ensure_bookmarks_tab, eval_js
+    if not status_id.isdigit():
+        raise ValueError(f"status id must be numeric: {status_id!r}")
+
+    from .chrome_session import (
+        BOOKMARKS_TAB_GUARD_JS,
+        ChromeSessionError,
+        bookmarks_tab_ready,
+        ensure_bookmarks_tab,
+        eval_js,
+    )
 
     tab = ensure_bookmarks_tab(browser_app)
+    raw_guard = eval_js(browser_app, tab, BOOKMARKS_TAB_GUARD_JS)
+    try:
+        guard = json.loads(raw_guard or "{}")
+    except json.JSONDecodeError as exc:
+        raise ChromeSessionError(f"bookmarks tab guard did not return JSON: {raw_guard!r}") from exc
+    if not isinstance(guard, dict) or not bookmarks_tab_ready(guard):
+        selected = guard.get("selected_label") if isinstance(guard, dict) else None
+        raise ChromeSessionError(
+            "X Bookmarks is showing "
+            f"{selected or 'another tab'!r}; select the Bookmarks tab before unbookmarking."
+        )
+
     raw = eval_js(browser_app, tab, click_script(status_id))
     try:
         payload = json.loads(raw or "{}")

@@ -15,6 +15,7 @@ def export_obsidian(
     min_confidence: float = 0.0,
     include_projects: bool = True,
     include_clusters: bool = False,
+    include_inactive: bool = False,
 ) -> tuple[int, int]:
     """Export bookmarks as Obsidian Markdown notes."""
     vault = Path(vault)
@@ -24,7 +25,7 @@ def export_obsidian(
     projects_dir = ensure_dir(vault / "Projects") if include_projects else None
     clusters_dir = ensure_dir(vault / "Clusters") if include_clusters else None
 
-    bookmarks = store.list_bookmarks()
+    bookmarks = store.list_bookmarks(include_inactive=include_inactive)
     include_categories = {c.strip() for c in (include_categories or set()) if c.strip()}
     exclude_categories = {c.strip() for c in (exclude_categories or set()) if c.strip()}
 
@@ -38,6 +39,9 @@ def export_obsidian(
 
         # Apply filters
         if row["is_deleted"]:
+            skipped += 1
+            continue
+        if not row["is_exportable"]:
             skipped += 1
             continue
 
@@ -111,9 +115,17 @@ def export_obsidian(
     return exported, skipped
 
 
+def _note_stem(row) -> str:
+    keys = row.keys()
+    summary = row["summary"] if "summary" in keys else None
+    text = row["tweet_text"] if "tweet_text" in keys else None
+    base = summary or text or row["status_id"]
+    status = slugify(str(row["status_id"]), fallback="status")
+    return f"{status}-{slugify(base)}"
+
+
 def _note_filename(row) -> str:
-    base = row["summary"] or row["tweet_text"] or row["status_id"]
-    return f"{row['status_id']}-{slugify(base)}.md"
+    return f"{_note_stem(row)}.md"
 
 
 def _render_note(store, row, classifs) -> str:
@@ -145,8 +157,9 @@ def _render_note(store, row, classifs) -> str:
     cat_links = []
     for c in classifs:
         slug = c["category_slug"]
-        label = slug.replace("-", " ").title()
-        cat_links.append(f"[[Topics/{label}]]")
+        cat_row = store.get_category(slug)
+        label = cat_row["label"] if cat_row else slug.replace("-", " ").title()
+        cat_links.append(f"[[Topics/{slugify(label)}]]")
     cat_str = ", ".join(cat_links)
 
     lines.extend([
@@ -161,7 +174,7 @@ def _render_note(store, row, classifs) -> str:
         row["why_it_matters"] or "",
         "",
         "## Tweet Text",
-        row["tweet_text"] or row["raw_text"] or "",
+        row["tweet_text"] or "",
     ])
 
     if enrichments:
@@ -219,8 +232,7 @@ def _render_project(project, sources) -> str:
     if sources:
         lines.extend(["## Evidence", ""])
         for s in sources:
-            text = s["tweet_text"] or s["raw_text"] or ""
-            lines.append(f"- [[Bookmarks/{s['status_id']}-{slugify(text[:50])}]]")
+            lines.append(f"- [[Bookmarks/{_note_stem(s)}]]")
     return "\n".join(lines) + "\n"
 
 
@@ -235,6 +247,5 @@ def _render_cluster(cluster, members) -> str:
         "",
     ]
     for m in members[:20]:
-        text = m["tweet_text"] or m["raw_text"] or ""
-        lines.append(f"- [[Bookmarks/{m['status_id']}-{slugify(text[:50])}]]")
+        lines.append(f"- [[Bookmarks/{_note_stem(m)}]]")
     return "\n".join(lines) + "\n"

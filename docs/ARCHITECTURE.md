@@ -62,19 +62,18 @@ src/tweetkb/
     csv.py             CSV adapter
   server.py            Review UI HTTP server
   review.py            Review state machine, actions
-  embeddings.py        Local and optional provider embedding helpers
   util.py              Shared utilities
-  search.py            FTS search over tweets and enrichments
+  search.py            exact-token search, FTS5 ranking, snippets, facets
 ```
 
 ## Data Flow
 
 ### Collection
-1. Browser-Harness scrolls x.com/i/history, extracts tweet data
-2. Collector calls `store.upsert_bookmark()` for each tweet
+1. Apple Events or Browser-Harness reads x.com/i/history and extracts tweet data
+2. Collector calls `store.upsert_bookmark_with_status()` for each tweet
 3. Bookmark deduplicated by `status_id`
 4. `content_hash` skips re-analysis of unchanged bookmarks
-5. Collection run logged to `collection_runs`
+5. Collection metadata is recorded in `processing_events`
 
 ### Analysis
 1. `tweetkb analyze` runs pipeline stages
@@ -94,23 +93,27 @@ src/tweetkb/
 ## Key Design Decisions
 
 ### Why JSON columns for some enrichment?
-Rich structured fields (entities, links, tags) stored as JSON in `bookmarks` for simplicity. When these grow large or need querying, they migrate to proper join tables.
+Rich structured fields (entities, links, tags, classifications) live in normalized join tables (`bookmark_entities`, `bookmark_links`, `bookmark_tags`, `classifications`). Legacy v1 JSON columns exist only for migration and are not read by current exports.
 
 ### Why FTS5?
-Full-text search on tweet text, summary, and author fields via SQLite FTS5 virtual table with triggers keeping it in sync.
+SQLite FTS5 supplies the BM25 ranking signal over tweet text, summary, and author fields. Exact token-boundary matching remains the filter and also covers raw captures, enrichment text, and outbound links, because FTS tokenization differs on punctuation-bearing tokens such as `c++` and `3.14`.
 
 ### Why heuristic clustering?
-Avoids LLM dependency. Groups bookmarks by category + entity + domain overlap. Configurable threshold.
+Avoids LLM dependency. Groups bookmarks by primary category, then splits large categories by shared extracted entities. Configurable threshold.
 
 ### Why optional LLM?
 Users may want AI classification but shouldn't require API keys. Provider abstraction allows local Ollama or cloud OpenAI as opt-in.
 
 ## Performance Characteristics
 
-- **Collection**: ~50-100 bookmarks/minute via browser scroll
-- **Classification**: ~1000 bookmarks/second (local heuristic)
-- **Export**: ~500 notes/second for Obsidian
-- **FTS search**: Sub-100ms for 10K bookmarks
+- **Collection**: paced browser scrolling; X rate limits and page load dominate
+- **Classification**: local heuristic; no network or model call
+- **Export**: adapter-dependent file I/O
+- **Search**: measure with `tweetkb benchmark --stage search`; results report p50/p95 over local queries
+
+Run `tweetkb benchmark --stage analyze|export|search` on your own machine for
+numbers that apply to your archive and hardware. Benchmarks are measurements,
+not guarantees.
 
 ## Future Considerations
 

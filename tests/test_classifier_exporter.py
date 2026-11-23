@@ -3,7 +3,7 @@ from pathlib import Path
 from tweetkb.classifier import classify_text, embed_text
 from tweetkb.db import Store
 from tweetkb.exporters.obsidian import _note_filename as note_filename
-from tweetkb.exporters.obsidian import export_obsidian
+from tweetkb.exporters.obsidian import _note_stem, export_obsidian
 from tweetkb.exporters.spec import export_spec
 
 
@@ -31,6 +31,9 @@ def test_obsidian_export(tmp_path: Path):
     notes = list((tmp_path / "vault" / "Bookmarks").glob("*.md"))
     assert len(notes) == 1
     assert "status_id" in notes[0].read_text()
+    text = notes[0].read_text()
+    assert "[[Topics/ai-agents]]" in text
+    assert (tmp_path / "vault" / "Topics" / "ai-agents.md").exists()
     store.close()
 
 
@@ -96,6 +99,23 @@ def test_spec_export_builds_interactive_html(tmp_path: Path):
     assert "TweetKB Interactive Analysis Spec" in html
     assert "https://example.com/agent-tool" in html
     assert "https://pbs.twimg.com/media/test.jpg" in html
+    store.close()
+
+
+def test_note_link_stem_matches_note_filename(tmp_path: Path):
+    store = Store(tmp_path / "db.sqlite3", create=True)
+    store.init()
+    bookmark_id = store.upsert_bookmark(
+        {
+            "status_url": "https://x.com/a/status/100",
+            "tweet_text": "A long tweet body that goes past the fifty character limit and should still link correctly",
+        }
+    )
+    assert bookmark_id
+    row = store.get_bookmark(bookmark_id)
+    stem = _note_stem(row)
+    assert note_filename(row) == f"{stem}.md"
+    assert stem == note_filename(row)[:-3]
     store.close()
 
 

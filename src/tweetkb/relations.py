@@ -78,7 +78,8 @@ def author_map(store, handle: str, *, limit: int = 20) -> dict[str, Any]:
             """
             SELECT b.id, b.status_id, b.tweet_text
             FROM bookmarks b
-            WHERE b.is_deleted = 0 AND lower(IFNULL(b.author_handle, '')) = lower(?)
+            WHERE b.is_deleted = 0 AND b.is_active = 1
+              AND lower(IFNULL(b.author_handle, '')) = lower(?)
             ORDER BY b.captured_at DESC
             """,
             (needle,),
@@ -270,7 +271,7 @@ def _hits_for_kind(store, bookmark_id: int, kind: str) -> list[RelatedHit]:
             JOIN bookmark_links other ON other.link_id = mine.link_id AND other.bookmark_id != mine.bookmark_id
             JOIN links l ON l.id = mine.link_id
             JOIN bookmarks b ON b.id = other.bookmark_id
-            WHERE mine.bookmark_id = ? AND b.is_deleted = 0
+            WHERE mine.bookmark_id = ? AND b.is_deleted = 0 AND b.is_active = 1
               AND lower(IFNULL(l.domain, '')) NOT IN ({noise_sql})
             """,
             (bookmark_id, *noise),
@@ -286,7 +287,7 @@ def _hits_for_kind(store, bookmark_id: int, kind: str) -> list[RelatedHit]:
             JOIN links l ON lower(l.domain) = lower(mine_l.domain) AND l.id != mine_l.id
             JOIN bookmark_links other ON other.link_id = l.id AND other.bookmark_id != mine.bookmark_id
             JOIN bookmarks b ON b.id = other.bookmark_id
-            WHERE mine.bookmark_id = ? AND b.is_deleted = 0
+            WHERE mine.bookmark_id = ? AND b.is_deleted = 0 AND b.is_active = 1
               AND lower(IFNULL(mine_l.domain, '')) NOT IN ({noise_sql})
             """,
             (bookmark_id, *noise),
@@ -300,7 +301,7 @@ def _hits_for_kind(store, bookmark_id: int, kind: str) -> list[RelatedHit]:
             FROM bookmarks mine
             JOIN bookmarks b ON lower(IFNULL(b.author_handle,'')) = lower(IFNULL(mine.author_handle,''))
               AND b.id != mine.id
-            WHERE mine.id = ? AND b.is_deleted = 0 AND IFNULL(mine.author_handle,'') != ''
+            WHERE mine.id = ? AND b.is_deleted = 0 AND b.is_active = 1 AND IFNULL(mine.author_handle,'') != ''
             """,
             (bookmark_id,),
         )
@@ -313,7 +314,7 @@ def _hits_for_kind(store, bookmark_id: int, kind: str) -> list[RelatedHit]:
             FROM classifications mine
             JOIN classifications c ON c.category_slug = mine.category_slug AND c.is_primary = 1 AND c.bookmark_id != mine.bookmark_id
             JOIN bookmarks b ON b.id = c.bookmark_id
-            WHERE mine.bookmark_id = ? AND mine.is_primary = 1 AND b.is_deleted = 0
+            WHERE mine.bookmark_id = ? AND mine.is_primary = 1 AND b.is_deleted = 0 AND b.is_active = 1
             """,
             (bookmark_id,),
         )

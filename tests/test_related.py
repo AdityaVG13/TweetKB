@@ -153,3 +153,13 @@ def test_related_missing_database_does_not_create_one(tmp_path, capsys):
     code = main(["--db", str(missing), "related", "11"])
     assert code != 0
     assert not missing.exists()
+
+
+def test_author_map_uses_current_membership(store):
+    add_bookmark(store, "1", "one", handle="alice")
+    add_bookmark(store, "2", "two", handle="alice")
+    store.reconcile_active(["1"], "2026-11-22T12:00:00+00:00")
+
+    payload = author_map(store, "alice")
+
+    assert payload["total"] == 1

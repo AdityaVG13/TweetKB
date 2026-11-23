@@ -4,6 +4,7 @@ import argparse
 import json
 import shlex
 import sys
+from datetime import date
 from pathlib import Path
 
 from .checkpoint import Checkpoint
@@ -19,6 +20,17 @@ from .exporters.obsidian import export_obsidian
 from .exporters.spec import export_spec
 from .graph import export_graph_json
 from .server import ReviewServer
+
+
+def _iso_date(value: str) -> str:
+    """Reject date filters that would silently match nothing (typos, junk)."""
+    try:
+        date.fromisoformat(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"expected YYYY-MM-DD, got {value!r}"
+        ) from exc
+    return value
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -54,6 +66,11 @@ def main(argv: list[str] | None = None) -> int:
     collect.add_argument("--wait", type=float, default=1.5)
     collect.add_argument("--existing-tab", action="store_true")
     collect.add_argument("--normal-chrome", action="store_true")
+    collect.add_argument(
+        "--allow-chrome-restart",
+        action="store_true",
+        help="With --normal-chrome, allow TweetKB to close and reopen Chrome to enable remote debugging. Off by default.",
+    )
     collect.add_argument("--apple-events", action="store_true")
     collect.add_argument(
         "--headless",
@@ -78,6 +95,11 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=8,
         help="Stop after this many already-saved tweets in a row at the older end of the timeline. Ignores re-bookmarked tweets at the top.",
+    )
+    collect.add_argument(
+        "--reconcile",
+        action="store_true",
+        help="After a completed --all --no-stop-at-existing scan, mark live rows not seen in that scan inactive.",
     )
 
     # enrich
@@ -141,6 +163,7 @@ def main(argv: list[str] | None = None) -> int:
     analyze_export.add_argument("--min-confidence", type=float, default=0.0)
     analyze_export.add_argument("--include-projects", action="store_true", default=True)
     analyze_export.add_argument("--include-clusters", action="store_true", default=False)
+    analyze_export.add_argument("--include-inactive", action="store_true", help="Include inactive rows from the preserved archive")
 
     # classify (legacy, delegates to analyze)
     classify = sub.add_parser("classify", help="Classify bookmarks (alias for analyze --stage classify)")
@@ -178,6 +201,7 @@ def main(argv: list[str] | None = None) -> int:
     export.add_argument("--min-confidence", type=float, default=0.0)
     export.add_argument("--include-projects", action="store_true", default=True)
     export.add_argument("--include-clusters", action="store_true", default=False)
+    export.add_argument("--include-inactive", action="store_true", help="Include inactive rows from the preserved archive")
 
     # review
     review = sub.add_parser("review", help="Review bookmark actions")
@@ -210,10 +234,43 @@ def main(argv: list[str] | None = None) -> int:
     search.add_argument("--category", default=None, help="Primary category slug")
     search.add_argument("--domain", default=None, help="Outbound link domain, e.g. github.com")
     search.add_argument("--sort", default="rank", choices=["rank", "saved", "posted"], help="rank, saved (bookmark time), or posted (tweet time)")
-    search.add_argument("--saved-after", default=None, help="Only bookmarks captured on/after ISO date")
-    search.add_argument("--json", action="store_true", dest="as_json", help="Write {\"hits\":[...]} to stdout")
+    search.add_argument("--saved-after", type=_iso_date, default=None, help="Only bookmarks captured on/after ISO date")
+    search.add_argument("--posted-after", type=_iso_date, default=None, help="Only tweets posted on/after ISO date")
+    search.add_argument("--any", dest="match_any", action="store_true", help="Match any query token instead of all")
+    search.add_argument("--facets", action="store_true", help="Include category, domain, and author counts for the full match set")
+    search.add_argument("--json", action="store_true", dest="as_json", help="Write {\"count\":N,\"returned\":M,\"hits\":[...]} to stdout")
     search.add_argument("--open", nargs="?", const=1, type=int, dest="open_count", help="Open the top N tweet URLs")
     search.add_argument("--limit", type=int, default=50)
+    search.add_argument("--include-inactive", action="store_true", help="Include inactive rows no longer present in the current bookmark scan")
+
+    listing = sub.add_parser("list", help="List bookmarks as rows (table, CSV, or Markdown)")
+    listing.add_argument("query", nargs="*", help="Optional search query; accepts from:handle and cat:slug")
+    listing.add_argument("--from", dest="from_handle", default=None, help="Author handle, without @")
+    listing.add_argument("--category", default=None, help="Primary category slug")
+    listing.add_argument("--domain", default=None, help="Outbound link domain, e.g. github.com")
+    listing.add_argument("--sort", default="posted", choices=["posted", "saved", "rank"], help="posted, saved, or rank")
+    listing.add_argument("--saved-after", type=_iso_date, default=None, help="Only bookmarks captured on/after ISO date")
+    listing.add_argument("--posted-after", type=_iso_date, default=None, help="Only tweets posted on/after ISO date")
+    listing.add_argument("--has-link", action="store_true", help="Only rows with an outbound link")
+    listing.add_argument("--exclude-review", action="store_true", help="Skip bookmarks marked needs_review")
+    listing.add_argument("--min-confidence", type=float, default=0.0, help="Minimum primary classification confidence")
+    listing.add_argument("--any", dest="match_any", action="store_true", help="Match any query token instead of all")
+    listing.add_argument("--limit", type=int, default=50, help="Row limit; 0 means all")
+    listing.add_argument("--all", dest="all_rows", action="store_true", help="Ignore --limit")
+    listing.add_argument("--format", default="table", choices=["table", "csv", "md"])
+    listing.add_argument("--out", "-o", type=Path, default=None, help="Output file (csv/md) or directory (--group-by)")
+    listing.add_argument("--no-tweet-body", action="store_true", help="Omit tweet_body from the output")
+    listing.add_argument("--links", default="both", choices=["both", "tweet", "outbound"], help="Which URL columns to emit")
+    listing.add_argument("--link-kind", default="", help="Comma-separated link kinds: github,paper,model,video,website")
+    listing.add_argument("--title", action="store_true", help="Add a short title from the tweet's first line")
+    listing.add_argument("--provenance", action="store_true", help="Add membership and last_seen_at fields or annotations")
+    listing.add_argument("--explode-links", action="store_true", help="One row per outbound link")
+    listing.add_argument("--unique-links", action="store_true", help="One row per unique outbound URL")
+    listing.add_argument("--group-by", default=None, choices=["category", "domain"], help="Write one file per group")
+    listing.add_argument("--open", nargs="?", const=1, type=int, dest="open_count", help="Open the top N URLs")
+    listing.add_argument("--json", action="store_true", dest="as_json", help="Write rows as JSON to stdout")
+    listing.add_argument("--bom", action="store_true", help="Write CSV with a UTF-8 BOM for Excel")
+    listing.add_argument("--include-inactive", action="store_true", help="Include inactive rows no longer present in the current bookmark scan")
 
     sub.add_parser("tui", help="Instrument-panel TUI (search, meters, mermaid graph)")
     sub.add_parser("wizard", help="Numbered command menu")
@@ -237,7 +294,11 @@ def main(argv: list[str] | None = None) -> int:
 
     # benchmark
     bench = sub.add_parser("benchmark", help="Run performance benchmarks")
-    bench.add_argument("--stage", default="all", choices=["all", "analyze", "export"])
+    bench.add_argument("--stage", default="all", choices=["all", "analyze", "export", "search"])
+    bench.add_argument("--eval", type=Path, default=None, help="Check a private search eval JSON; exits 1 on drift")
+    bench.add_argument("--write-eval", type=Path, default=None, help="Capture current search results into an eval JSON")
+    bench.add_argument("--eval-query", action="append", default=[], help="Query for --write-eval (repeatable)")
+    bench.add_argument("--eval-limit", type=int, default=3, help="Number of top status IDs to pin per eval case")
 
     # compact
     compact = sub.add_parser("compact", help="Database maintenance")
@@ -249,8 +310,9 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("stats", help="Show database statistics")
     digest = sub.add_parser("digest", help="Aggregate categories, domains, and authors")
     digest.add_argument("--json", action="store_true", dest="as_json")
-    digest.add_argument("--saved-after", default=None, help="Only bookmarks captured on/after ISO date")
+    digest.add_argument("--saved-after", type=_iso_date, default=None, help="Only bookmarks captured on/after ISO date")
     digest.add_argument("--limit", type=int, default=20)
+    digest.add_argument("--include-inactive", action="store_true", help="Include inactive rows no longer present in the current bookmark scan")
     related = sub.add_parser("related", help="Bookmarks connected by url, domain, or author")
     related.add_argument("status_id", help="Status ID of the center tweet")
     related.add_argument("--kinds", default="url,domain,author", help="url, domain, author, cat")
@@ -589,7 +651,12 @@ def _dispatch(args, db_path: Path) -> int:
     if args.cmd == "digest":
         from .digest import build_digest, format_digest
 
-        payload = build_digest(store, saved_after=getattr(args, "saved_after", None), limit=getattr(args, "limit", 20) or 20)
+        payload = build_digest(
+            store,
+            saved_after=getattr(args, "saved_after", None),
+            limit=getattr(args, "limit", 20) or 20,
+            active_only=not bool(getattr(args, "include_inactive", False)),
+        )
         if getattr(args, "as_json", False):
             print(json.dumps(payload, indent=2))
         else:
@@ -640,6 +707,12 @@ def _dispatch(args, db_path: Path) -> int:
         return 0
 
     if args.cmd == "collect":
+        if getattr(args, "reconcile", False) and not (args.all and not args.stop_at_existing):
+            print("--reconcile requires --all --no-stop-at-existing so every live row is checked.", file=sys.stderr)
+            return 2
+        if getattr(args, "allow_chrome_restart", False) and not args.normal_chrome:
+            print("--allow-chrome-restart only applies with --normal-chrome.", file=sys.stderr)
+            return 2
         if not args.normal_chrome and not args.apple_events and not args.headless and sys.platform == "darwin":
             args.apple_events = True
         collector = _make_collector(store, args)
@@ -663,6 +736,17 @@ def _dispatch(args, db_path: Path) -> int:
             print("browser-harness: using local managed Chrome; no AI model or cloud API is used.", flush=True)
         if mode == "apple-events":
             print("apple-events: using your already-running Chrome. No remote debugging, no Chrome restart.", flush=True)
+        if mode == "normal-chrome":
+            if getattr(args, "allow_chrome_restart", False):
+                print(
+                    "normal-chrome: --allow-chrome-restart is set; Chrome may be closed and reopened with remote debugging.",
+                    flush=True,
+                )
+            else:
+                print(
+                    "normal-chrome: using your already-running Chrome. It will not be restarted; Apple Events are used if CDP is unavailable.",
+                    flush=True,
+                )
         if mode == "headless":
             print("headless: isolated Chrome copy of your profile. Your daily Chrome is left alone.", flush=True)
         if args.all:
@@ -689,12 +773,15 @@ def _dispatch(args, db_path: Path) -> int:
             all_bookmarks=args.all,
             stop_at_existing=args.stop_at_existing,
             known_streak=getattr(args, "stop_after_known", 8),
+            reconcile=bool(getattr(args, "reconcile", False)),
         )
         if result.login_required:
             print("X login required. Run `uv run tweetkb login`, finish login, then rerun collect.")
             return 2
         if result.needs_bookmarks_tab:
-            if result.debug_targets_empty:
+            if result.message:
+                print(result.message, file=sys.stderr)
+            elif result.debug_targets_empty:
                 print("Normal Chrome is open, but Browser-Harness/CDP sees zero tabs. "
                       "Restart normal Chrome with remote debugging enabled:\n"
                       "uv run tweetkb chrome-debug\n"
@@ -706,6 +793,20 @@ def _dispatch(args, db_path: Path) -> int:
             return 3
         print(f"saved={result.saved} changed={result.changed} unchanged={result.unchanged} "
               f"seen={result.seen} batches={result.batches}")
+        if result.rate_limited:
+            print("rate_limited=yes (local rows kept; current bookmark state was not reconciled)", file=sys.stderr)
+        if getattr(args, "reconcile", False):
+            if result.reconciled:
+                print(
+                    f"reconciled=yes inactive={result.inactive} scan_complete=yes "
+                    f"at_bottom={'yes' if result.at_bottom else 'no'} stop={result.stop_reason or 'unknown'}"
+                )
+            else:
+                print(
+                    f"reconciled=no (full scan did not finish; active state unchanged) "
+                    f"at_bottom={'yes' if result.at_bottom else 'no'} stop={result.stop_reason or 'unknown'}",
+                    file=sys.stderr,
+                )
         return 0
 
     if args.cmd == "enrich":
@@ -729,7 +830,7 @@ def _dispatch(args, db_path: Path) -> int:
             flush=True,
         )
         for row in bookmarks[:5]:
-            text = " ".join((row["tweet_text"] or row["raw_text"] or "").split())[:90]
+            text = " ".join((row["tweet_text"] or "").split())[:90]
             print(f"enrich: queued {row['status_id']} {row['status_url']} {text}", flush=True)
         if len(bookmarks) > 5:
             print(f"enrich: ... {len(bookmarks) - 5} more queued", flush=True)
@@ -776,7 +877,7 @@ def _dispatch(args, db_path: Path) -> int:
         for row in store.list_bookmarks():
             bookmark_id = int(row["id"])
             links = [r["url"] for r in store.get_bookmark_links(bookmark_id)]
-            text = (row["tweet_text"] or "") + "\n" + (row["raw_text"] or "")
+            text = row["tweet_text"] or ""
             entity_tuples = extract_entities(text, links)
             for name, etype, source in entity_tuples:
                 entity_id = store.upsert_entity(name, etype, source)
@@ -791,7 +892,7 @@ def _dispatch(args, db_path: Path) -> int:
         count = 0
         for row in store.list_bookmarks():
             bookmark_id = int(row["id"])
-            text = (row["tweet_text"] or "") + "\n" + (row["raw_text"] or "")
+            text = row["tweet_text"] or ""
             vector, provider, model = embed_text(text, provider=args.provider)
             store.set_embedding(bookmark_id, vector, provider, model, row["content_hash"])
             count += 1
@@ -824,6 +925,8 @@ def _dispatch(args, db_path: Path) -> int:
 
     if args.cmd == "search":
         return _cmd_search(args, store)
+    if args.cmd == "list":
+        return _cmd_list(args, store)
 
     if args.cmd == "benchmark":
         return _cmd_benchmark(args, store)
@@ -885,10 +988,11 @@ def _make_collector(store, args):
     browser_cfg = config.get("browser", {})
     return BrowserHarnessCollector(
         store,
-        Checkpoint(),
+        Checkpoint(store.path.parent / "checkpoint.json"),
         browser_app=args.browser_app or browser_cfg.get("app", "Google Chrome"),
         browser_profile=args.browser_profile or Path(browser_cfg.get("profile", "")),
         debug_port=args.debug_port or browser_cfg.get("debug_port", 9222),
+        allow_chrome_restart=bool(getattr(args, "allow_chrome_restart", False)),
     )
 
 
@@ -988,6 +1092,7 @@ def _cmd_export(args, store) -> int:
             min_confidence=args.min_confidence,
             include_projects=args.include_projects,
             include_clusters=args.include_clusters,
+            include_inactive=bool(getattr(args, "include_inactive", False)),
         )
     elif adapter == "logseq":
         exported, skipped = export_logseq(
@@ -996,6 +1101,7 @@ def _cmd_export(args, store) -> int:
             exclude_categories=exclude_cats,
             exclude_review=args.exclude_review,
             min_confidence=args.min_confidence,
+            include_inactive=bool(getattr(args, "include_inactive", False)),
         )
     elif adapter == "markdown":
         exported, skipped = export_markdown(
@@ -1004,6 +1110,7 @@ def _cmd_export(args, store) -> int:
             exclude_categories=exclude_cats,
             exclude_review=args.exclude_review,
             min_confidence=args.min_confidence,
+            include_inactive=bool(getattr(args, "include_inactive", False)),
         )
     elif adapter == "spec":
         exported, skipped = export_spec(
@@ -1014,6 +1121,7 @@ def _cmd_export(args, store) -> int:
             min_confidence=args.min_confidence,
             include_projects=args.include_projects,
             include_clusters=args.include_clusters,
+            include_inactive=bool(getattr(args, "include_inactive", False)),
         )
     elif adapter == "jsonl":
         exported, skipped = export_jsonl(
@@ -1022,6 +1130,7 @@ def _cmd_export(args, store) -> int:
             exclude_categories=exclude_cats,
             exclude_review=args.exclude_review,
             min_confidence=args.min_confidence,
+            include_inactive=bool(getattr(args, "include_inactive", False)),
         )
     elif adapter == "csv":
         exported, skipped = export_csv(
@@ -1030,6 +1139,7 @@ def _cmd_export(args, store) -> int:
             exclude_categories=exclude_cats,
             exclude_review=args.exclude_review,
             min_confidence=args.min_confidence,
+            include_inactive=bool(getattr(args, "include_inactive", False)),
         )
     else:
         print(f"Unknown adapter: {adapter}")
@@ -1062,7 +1172,7 @@ def _cmd_review(args, store) -> int:
         if not row:
             print(f"Not found: {args.status_id}")
             return 1
-        store.review_bookmark(int(row["id"]), "approved")
+        store.review_bookmark(int(row["id"]), "approved", exportable=True)
         print(f"approved {args.status_id}")
         return 0
 
@@ -1071,7 +1181,7 @@ def _cmd_review(args, store) -> int:
         if not row:
             print(f"Not found: {args.status_id}")
             return 1
-        store.review_bookmark(int(row["id"]), "excluded")
+        store.review_bookmark(int(row["id"]), "excluded", exportable=False)
         print(f"excluded {args.status_id}")
         return 0
 
@@ -1242,64 +1352,228 @@ def _cmd_atlas(args, store) -> int:
     return 0
 
 
+def _cmd_list(args, store) -> int:
+    from .list_export import (
+        LINK_KINDS,
+        build_rows,
+        record_fieldnames,
+        render_table,
+        to_records,
+        write_csv,
+        write_grouped,
+        write_markdown,
+    )
+
+    query = " ".join(args.query) if isinstance(args.query, list) else (args.query or "")
+    limit = None if getattr(args, "all_rows", False) or getattr(args, "limit", 50) == 0 else args.limit
+    fmt = args.format
+    out = args.out
+    if out is not None and fmt == "table":
+        suffix = out.suffix.lower()
+        if suffix == ".csv":
+            fmt = "csv"
+        elif suffix in {".md", ".markdown"}:
+            fmt = "md"
+    if getattr(args, "as_json", False) and out is not None:
+        print("choose --json or --out, not both", file=sys.stderr)
+        return 2
+    if args.group_by:
+        if fmt == "table":
+            print("--group-by needs --format csv|md and --out DIR", file=sys.stderr)
+            return 2
+        if out is None:
+            print("--group-by needs --out DIR", file=sys.stderr)
+            return 2
+    elif fmt in {"csv", "md"} and out is None:
+        print(f"--format {fmt} needs --out PATH", file=sys.stderr)
+        return 2
+    elif out is not None and fmt == "table":
+        print("--out needs --format csv|md (or a .csv/.md suffix)", file=sys.stderr)
+        return 2
+
+    kinds = {part.strip().lower() for part in (args.link_kind or "").split(",") if part.strip()}
+    unknown = sorted(kinds - set(LINK_KINDS))
+    if unknown:
+        print(f"unknown link kind(s): {', '.join(unknown)}; choose {', '.join(LINK_KINDS)}", file=sys.stderr)
+        return 2
+
+    try:
+        rows = build_rows(
+            store,
+            query=query,
+            limit=limit,
+            category=getattr(args, "category", None),
+            domain=getattr(args, "domain", None),
+            from_handle=getattr(args, "from_handle", None),
+            sort=getattr(args, "sort", "posted") or "posted",
+            saved_after=getattr(args, "saved_after", None),
+            posted_after=getattr(args, "posted_after", None),
+            has_link=bool(getattr(args, "has_link", False)),
+            exclude_review=bool(getattr(args, "exclude_review", False)),
+            min_confidence=float(getattr(args, "min_confidence", 0.0) or 0.0),
+            match_any=bool(getattr(args, "match_any", False)),
+            link_kinds=kinds or None,
+            include_inactive=bool(getattr(args, "include_inactive", False)),
+        )
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    include_body = not bool(getattr(args, "no_tweet_body", False))
+    records = to_records(
+        rows,
+        links_mode=args.links,
+        include_body=include_body,
+        include_title=bool(getattr(args, "title", False)),
+        explode=bool(getattr(args, "explode_links", False)),
+        unique=bool(getattr(args, "unique_links", False)),
+        include_provenance=bool(getattr(args, "provenance", False)),
+    )
+
+    if getattr(args, "as_json", False):
+        print(json.dumps({"count": len(records), "rows": records}, indent=2))
+        return 0
+
+    if args.group_by:
+        assert out is not None
+        counts = write_grouped(
+            rows,
+            out,
+            group_by=args.group_by,
+            fmt=fmt,
+            links_mode=args.links,
+            include_body=include_body,
+            include_title=bool(getattr(args, "title", False)),
+            explode=bool(getattr(args, "explode_links", False)),
+            unique=bool(getattr(args, "unique_links", False)),
+            bom=bool(getattr(args, "bom", False)),
+            include_provenance=bool(getattr(args, "provenance", False)),
+        )
+        print(f"rows={len(rows)} groups={len(counts)} out={out}")
+        for key, count in counts.items():
+            print(f"  {key}: {count}")
+        return 0
+
+    if fmt == "csv":
+        assert out is not None
+        fields = record_fieldnames(
+            links_mode=args.links,
+            include_body=include_body,
+            include_title=bool(getattr(args, "title", False)),
+            include_provenance=bool(getattr(args, "provenance", False)),
+        )
+        write_csv(records, out, fields, bom=bool(getattr(args, "bom", False)))
+        print(f"rows={len(records)} out={out}")
+    elif fmt == "md":
+        assert out is not None
+        write_markdown(records, out, links_mode=args.links, include_body=include_body)
+        print(f"rows={len(records)} out={out}")
+    else:
+        if records:
+            print(render_table(records, links_mode=args.links))
+        else:
+            print("no rows", file=sys.stderr)
+
+    if getattr(args, "open_count", None):
+        if args.links == "outbound":
+            urls: list[str] = []
+            for rec in records:
+                urls.extend(
+                    part.strip()
+                    for part in str(rec.get("outbound_url") or "").split(" | ")
+                    if part.strip()
+                )
+        else:
+            urls = [row.tweet_url for row in rows if row.tweet_url]
+        deduped = list(dict.fromkeys(urls))[: int(args.open_count)]
+        return _open_urls(deduped)
+    return 0
+
+
 def _cmd_search(args, store) -> int:
     from .normalize import display_tweet_text
-    from .search import search_bookmarks
+    from .search import search_bookmarks_meta
 
     query = " ".join(args.query) if isinstance(args.query, list) else (args.query or "")
     try:
-        hits = search_bookmarks(
+        result = search_bookmarks_meta(
             store,
             query,
-            limit=getattr(args, "limit", 50) or 50,
+            limit=getattr(args, "limit", 50),
             from_handle=getattr(args, "from_handle", None),
             category=getattr(args, "category", None),
             domain=getattr(args, "domain", None),
             sort=getattr(args, "sort", "rank") or "rank",
             saved_after=getattr(args, "saved_after", None),
+            posted_after=getattr(args, "posted_after", None),
+            match_any=bool(getattr(args, "match_any", False)),
+            active_only=not bool(getattr(args, "include_inactive", False)),
         )
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    hits = result.hits
     as_json = bool(getattr(args, "as_json", False))
     if as_json:
-        print(
-            json.dumps(
+        payload: dict[str, object] = {
+            "count": result.total,
+            "returned": len(hits),
+            "active_only": result.active_only,
+            "query": result.query,
+            "hits": [
                 {
-                    "count": len(hits),
-                    "hits": [
-                        {
-                            "status_id": hit.status_id,
-                            "status_url": hit.status_url,
-                            "author_handle": hit.author_handle,
-                            "tweet_text": hit.tweet_text,
-                            "snippet": hit.snippet,
-                            "rank": hit.rank,
-                            "category": hit.category,
-                            "outbound_links": list(hit.outbound_links),
-                            "captured_at": hit.captured_at,
-                            "created_at": hit.created_at,
-                        }
-                        for hit in hits
-                    ]
+                    "status_id": hit.status_id,
+                    "status_url": hit.status_url,
+                    "author_handle": hit.author_handle,
+                    "author_name": hit.author_name,
+                    "confidence": hit.confidence,
+                    "needs_review": hit.needs_review,
+                    "tweet_text": hit.tweet_text,
+                    "snippet": hit.snippet,
+                    "snippet_field": hit.snippet_field,
+                    "matched_fields": list(hit.matched_fields),
+                    "rank": hit.rank,
+                    "category": hit.category,
+                    "outbound_links": list(hit.outbound_links),
+                    "captured_at": hit.captured_at,
+                    "created_at": hit.created_at,
+                    "is_active": hit.is_active,
+                    "last_seen_at": hit.last_seen_at,
                 }
-            )
-        )
+                for hit in hits
+            ],
+        }
+        if getattr(args, "facets", False):
+            payload["facets"] = result.facets.as_dict()
+        print(json.dumps(payload))
     elif not hits:
-        print("no matches", file=sys.stderr)
+        print(f"no matches (0 of {result.total})", file=sys.stderr)
     else:
-        print(f"{len(hits)} hits", file=sys.stderr)
+        print(f"{len(hits)} of {result.total} hits", file=sys.stderr)
         for hit in hits:
             handle = f"@{hit.author_handle}" if hit.author_handle else "-"
             category = hit.category or "-"
-            text = display_tweet_text(hit.tweet_text or hit.snippet or "")
-            print(f"{hit.status_id}  {handle}  {category}")
+            match = f"  match={'+'.join(hit.matched_fields)}" if hit.matched_fields else ""
+            print(f"{hit.status_id}  {handle}  {category}{match}")
+            text = display_tweet_text(hit.snippet or hit.tweet_text or "")
             print(text[:240])
+            if hit.snippet_field and hit.snippet_field != "tweet" and hit.tweet_text:
+                tweet = display_tweet_text(hit.tweet_text)
+                if tweet and tweet != text:
+                    print(f"tweet: {tweet[:240]}")
             if hit.status_url:
                 print(hit.status_url)
             for url in hit.outbound_links:
                 print(url)
             print()
+    if getattr(args, "facets", False) and not as_json and hits:
+        for label, values in (
+            ("category", result.facets.categories),
+            ("domain", result.facets.domains),
+            ("author", result.facets.authors),
+        ):
+            if values:
+                print(f"{label}: " + "  ".join(f"{name}={count}" for name, count in values[:10]), file=sys.stderr)
     open_count = getattr(args, "open_count", None)
     if open_count:
         return _open_urls([hit.status_url for hit in hits if hit.status_url][: int(open_count)])
@@ -1356,11 +1630,28 @@ def _cmd_benchmark(args, store) -> int:
     import time
 
     if args.stage in ("all", "analyze"):
+        import sqlite3
+        import tempfile
+
         from .analyzer import run_analysis
-        start = time.perf_counter()
-        run_analysis(store, stage="all", changed_only=False)
-        elapsed = time.perf_counter() - start
-        bookmarks = store.conn.execute("SELECT count(*) FROM bookmarks WHERE is_deleted = 0").fetchone()[0]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bench_path = Path(tmpdir) / "benchmark.sqlite3"
+            target = sqlite3.connect(bench_path)
+            try:
+                store.conn.backup(target)
+            finally:
+                target.close()
+            bench_store = DBStore(bench_path)
+            try:
+                start = time.perf_counter()
+                run_analysis(bench_store, stage="all", changed_only=False)
+                elapsed = time.perf_counter() - start
+                bookmarks = bench_store.conn.execute(
+                    "SELECT count(*) FROM bookmarks WHERE is_deleted = 0"
+                ).fetchone()[0]
+            finally:
+                bench_store.close()
         print(f"analyze: {elapsed:.2f}s for {bookmarks} bookmarks ({bookmarks/elapsed:.0f}/s)")
 
     if args.stage in ("all", "export"):
@@ -1371,8 +1662,58 @@ def _cmd_benchmark(args, store) -> int:
             start = time.perf_counter()
             export_obsidian(store, Path(tmpdir))
             elapsed = time.perf_counter() - start
-            bookmarks = store.conn.execute("SELECT count(*) FROM bookmarks WHERE is_deleted = 0").fetchone()[0]
+            bookmarks = store.conn.execute(
+                "SELECT count(*) FROM bookmarks WHERE is_deleted = 0 AND is_active = 1"
+            ).fetchone()[0]
             print(f"export (obsidian): {elapsed:.2f}s for {bookmarks} bookmarks ({bookmarks/elapsed:.0f}/s)")
+
+    if args.stage in ("all", "search"):
+        from .search import search_bookmarks_meta
+        from .search_eval import (
+            DEFAULT_QUERIES,
+            capture_eval,
+            check_eval,
+            load_eval,
+            write_eval,
+        )
+
+        queries = list(getattr(args, "eval_query", []) or DEFAULT_QUERIES)
+        if getattr(args, "write_eval", None):
+            try:
+                payload = capture_eval(
+                    store, queries, limit=getattr(args, "eval_limit", 3)
+                )
+                path = write_eval(args.write_eval, payload)
+            except ValueError as exc:
+                print(str(exc), file=sys.stderr)
+                return 2
+            print(f"wrote search eval: {path} ({len(payload['cases'])} cases)")
+        if getattr(args, "eval", None):
+            try:
+                eval_payload = load_eval(args.eval)
+                failures = check_eval(store, eval_payload)
+            except ValueError as exc:
+                print(str(exc), file=sys.stderr)
+                return 2
+            if failures:
+                for failure in failures:
+                    print(f"search eval: {failure}", file=sys.stderr)
+                return 1
+            print(f"search eval: ok ({len(eval_payload.get('cases', []))} cases)")
+        timings: list[float] = []
+        totals: list[int] = []
+        for query in queries:
+            start = time.perf_counter()
+            result = search_bookmarks_meta(store, query, limit=50)
+            timings.append(time.perf_counter() - start)
+            totals.append(result.total)
+        ordered = sorted(timings)
+        p50 = ordered[len(ordered) // 2]
+        p95 = ordered[max(0, int(len(ordered) * 0.95) - 1)]
+        print(
+            f"search: p50={p50 * 1000:.1f}ms p95={p95 * 1000:.1f}ms "
+            f"queries={len(queries)} matches={sum(totals)}"
+        )
 
     return 0
 

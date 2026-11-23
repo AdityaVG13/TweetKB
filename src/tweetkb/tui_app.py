@@ -14,7 +14,7 @@ from .digest import build_digest
 from .graphview import ascii_flowchart, category_meters, mermaid_flowchart, sonar_scope
 from .normalize import display_tweet_text
 from .relations import related_bookmarks
-from .search import SearchHit, search_bookmarks
+from .search import SearchHit, search_bookmarks_meta
 
 
 class HitHighlighted(Message):
@@ -81,7 +81,7 @@ class HitPane(Static):
             hit = self.hits[index]
             selected = index == self.cursor
             mark = ">" if selected else " "
-            snippet = display_tweet_text(hit.tweet_text or hit.snippet or "")[:72]
+            snippet = display_tweet_text(hit.snippet or hit.tweet_text or "")[:72]
             handle = f"@{hit.author_handle}" if hit.author_handle else "-"
             style = "bold #3ee0c4" if selected else "#9fddd0"
             body.append(f"{mark} {hit.status_id}  {handle}  {hit.category or '-'}\n", style=style)
@@ -154,6 +154,7 @@ class TweetKBApp(App[int]):
         self.digest = build_digest(store, limit=8)
         self._neighbors: list = []
         self._hit_count = 0
+        self._hit_total = 0
 
     def compose(self) -> ComposeResult:
         yield Static(self._chrome_line(), id="chrome")
@@ -257,18 +258,22 @@ class TweetKBApp(App[int]):
         self._neighbors = []
         if not query:
             self._hit_count = 0
+            self._hit_total = 0
             self.query_one("#chrome", Static).update(self._chrome_line())
             self.query_one("#hits_label", Label).update("HITS")
             self.query_one("#card", Static).update("type a query and press enter")
             self._paint_graph()
             return
         try:
-            hits = search_bookmarks(self.store, query, limit=200)
+            result = search_bookmarks_meta(self.store, query, limit=200)
+            hits = result.hits
         except ValueError as exc:
             self._hit_count = 0
+            self._hit_total = 0
             self.query_one("#card", Static).update(str(exc))
             return
         self._hit_count = len(hits)
+        self._hit_total = result.total
         self.query_one("#chrome", Static).update(self._chrome_line())
         if not hits:
             self.query_one("#hits_label", Label).update("HITS  0")
@@ -279,7 +284,10 @@ class TweetKBApp(App[int]):
         hits_view.set_hits(hits)
         self._select(hits[0], hits_view)
         hits_view.focus()
-        self.notify(f"{self._hit_count} matches", timeout=2)
+        if result.total > len(hits):
+            self.notify(f"{len(hits)} of {result.total} matches", timeout=2)
+        else:
+            self.notify(f"{result.total} matches", timeout=2)
 
     def on_hit_highlighted(self, event: HitHighlighted) -> None:
         self._select(event.hit, self.query_one("#hits", HitPane))
@@ -288,13 +296,19 @@ class TweetKBApp(App[int]):
         self.center = hit
         self._show_card(hit)
         self._refresh_graph()
-        self.query_one("#hits_label", Label).update(f"HITS  {pane.cursor + 1}/{len(pane.hits)}")
+        label = f"HITS  {pane.cursor + 1}/{len(pane.hits)}"
+        if self._hit_total > len(pane.hits):
+            label += f"  · {self._hit_total} total"
+        self.query_one("#hits_label", Label).update(label)
 
     def _chrome_line(self) -> str:
         total = self.digest.get("total") or 0
         review = self.digest.get("needs_review") or 0
+        inactive = self.digest.get("inactive") or 0
         matches = f"  matches {self._hit_count}" if self._hit_count else ""
-        return f"saved {total}  review {review}{matches}"
+        if matches and self._hit_total > self._hit_count:
+            matches += f"/{self._hit_total}"
+        return f"saved {total}  archived {inactive}  review {review}{matches}"
 
     def _meter_text(self) -> str:
         cats = self.digest.get("categories") or []
@@ -303,8 +317,10 @@ class TweetKBApp(App[int]):
     def _show_card(self, hit: SearchHit) -> None:
         text = display_tweet_text(hit.tweet_text or "")
         links = "\n".join(hit.outbound_links) or "(no outbound links)"
+        match = f"MATCH {', '.join(hit.matched_fields)}\n" if hit.matched_fields else ""
         body = (
-            f"{hit.status_id}  @{hit.author_handle or '-'}  {hit.category or '-'}\n\n"
+            f"{hit.status_id}  @{hit.author_handle or '-'}  {hit.category or '-'}\n"
+            f"{match}\n"
             f"{text}\n\n"
             f"{hit.status_url}\n"
             f"{links}\n\n"

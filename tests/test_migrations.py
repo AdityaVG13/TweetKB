@@ -5,7 +5,7 @@ from tweetkb.migrations import SCHEMA_VERSION, migrate
 
 def test_schema_version():
     """Schema version is set correctly."""
-    assert SCHEMA_VERSION == 4
+    assert SCHEMA_VERSION == 5
 
 
 def test_migrate_creates_tables(tmp_path: Path):
@@ -68,8 +68,6 @@ def test_migrate_legacy_v1_preserves_bookmarks(tmp_path: Path):
     assert row["review_state"] == "new"
     classification = conn.execute("SELECT category_slug FROM classifications WHERE bookmark_id = ?", (row["id"],)).fetchone()
     assert classification["category_slug"] == "ai-agents"
-    version = conn.execute("SELECT max(version) AS v FROM schema_migrations").fetchone()["v"]
-    assert version == 4
     tag = conn.execute(
         """SELECT t.name FROM tags t
            JOIN bookmark_tags bt ON bt.tag_id = t.id
@@ -77,6 +75,8 @@ def test_migrate_legacy_v1_preserves_bookmarks(tmp_path: Path):
         (row["id"],),
     ).fetchone()
     assert tag["name"] == "agents"
+    version = conn.execute("SELECT max(version) AS v FROM schema_migrations").fetchone()["v"]
+    assert version == 5
     conn.close()
 
 
@@ -116,6 +116,8 @@ def test_repair_v2_adds_review_state(tmp_path: Path):
 
     cols = [r["name"] for r in conn.execute("PRAGMA table_info(bookmarks)").fetchall()]
     assert "review_state" in cols
+    assert "is_active" in cols
+    assert "last_seen_at" in cols
     assert "processing_events" in [
         r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
     ]
@@ -136,7 +138,7 @@ def test_migrate_adds_content_enrichments(tmp_path: Path):
     tables = [r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
     assert "content_enrichments" in tables
     version = conn.execute("SELECT max(version) AS v FROM schema_migrations").fetchone()["v"]
-    assert version == 4
+    assert version == 5
     conn.close()
 
 

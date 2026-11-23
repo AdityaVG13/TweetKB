@@ -112,7 +112,7 @@ def enrich_with_apple_events(
         else:
             result.skipped += 1
 
-        bookmark_text = "\n".join([row["tweet_text"] or "", row["raw_text"] or "", content])
+        bookmark_text = "\n".join([row["tweet_text"] or "", content])
         if should_capture_conversation(bookmark_text, payload, mode=include_conversation):
             conversation_text = format_conversation_context(payload, max_items=max_conversation_items)
             if conversation_text:
@@ -291,7 +291,7 @@ def capture_x_content_with_apple_events(
     }).find(Boolean) || '';
     const authorLink = Array.from(article.querySelectorAll('a[href^="/"]')).map(a => a.getAttribute('href') || '')
       .find(href => /^\/[^/?#]+$/.test(href) && !href.includes('/i/')) || '';
-    const isBookmarked = Boolean(targetStatusId && statusLink.includes(`/status/${targetStatusId}`));
+    const isBookmarked = Boolean(targetStatusId && statusLink.includes('/status/') && statusLink.split('/status/')[1].split(/[/?#]/)[0] === targetStatusId);
     return {
       role: isBookmarked ? 'bookmarked' : 'thread-or-reply',
       author_handle: authorLink.replace(/^\//, ''),

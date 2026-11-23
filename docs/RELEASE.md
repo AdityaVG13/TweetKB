@@ -118,7 +118,7 @@ and release scan results.
 
 ```bash
 git push origin main
-git tag -a v0.3.0 -m "TweetKB v0.3.0"
-git push origin v0.3.0
-gh release create v0.3.0 --title "TweetKB v0.3.0" --notes-file docs/RELEASE_NOTES_v0.3.0.md
+git tag -a vX.Y.Z -m "TweetKB vX.Y.Z"
+git push origin vX.Y.Z
+gh release create vX.Y.Z --title "TweetKB vX.Y.Z" --notes-file docs/RELEASE_NOTES_vX.Y.Z.md
 ```

@@ -4,13 +4,51 @@ import json
 import subprocess
 import time
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 BOOKMARKS_URL = "https://x.com/i/history"
 COLLECTION_PATHS = ("/i/history", "/i/bookmarks")
+BOOKMARKS_TAB_GUARD_JS = r"""
+(() => {
+  const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
+  const labelOf = (tab) => (tab ? (tab.innerText || tab.textContent || '').trim() : '');
+  const bookmarksTab = tabs.find(t => /bookmarks/i.test(labelOf(t)));
+  const selected = tabs.find(t => t.getAttribute('aria-selected') === 'true');
+  return JSON.stringify({
+    url: location.href,
+    tabs: tabs.map(labelOf),
+    bookmarks_tab: !!bookmarksTab,
+    bookmarks_selected: !!(bookmarksTab && bookmarksTab.getAttribute('aria-selected') === 'true'),
+    selected_label: labelOf(selected),
+    articles: document.querySelectorAll('article').length
+  });
+})()
+"""
+
+
+def bookmarks_tab_ready(guard: dict) -> bool:
+    """Fail closed unless the page is the Bookmarks tab.
+
+    History exposes Bookmarks as one of several tabs, so it needs an
+    affirmative presence+selection match. The legacy /i/bookmarks page is
+    bookmarks-only and has no tab strip; its exact URL is enough.
+    """
+    if not isinstance(guard, dict):
+        return False
+    if guard.get("bookmarks_tab") and guard.get("bookmarks_selected"):
+        return True
+    url = guard.get("url")
+    if not isinstance(url, str):
+        return False
+    return is_collection_url(url) and urlparse(url).path.rstrip("/") == "/i/bookmarks"
 
 
 def is_collection_url(url: str) -> bool:
-    return any(path in url for path in COLLECTION_PATHS)
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host not in {"x.com", "www.x.com", "twitter.com", "www.twitter.com"}:
+        return False
+    return parsed.path.rstrip("/") in COLLECTION_PATHS
 
 
 @dataclass(frozen=True)
@@ -74,7 +112,7 @@ def list_tabs(app: str) -> list[ChromeTab]:
 def find_bookmarks_tab(app: str) -> ChromeTab | None:
     tabs = list_tabs(app)
     for tab in tabs:
-        if "/i/history" in tab.url:
+        if is_collection_url(tab.url) and urlparse(tab.url).path.rstrip("/") == "/i/history":
             return tab
     for tab in tabs:
         if is_collection_url(tab.url):

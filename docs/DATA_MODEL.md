@@ -2,7 +2,7 @@
 
 ## Schema Version
 
-Current: **version 4** (2026-05-08)
+Current: **version 5** (2026-11-22)
 Migration system tracks applied migrations in `schema_migrations` table.
 
 ## Core Tables
@@ -26,12 +26,14 @@ Primary tweet storage. One row per bookmarked tweet.
 | content_hash | TEXT NOT NULL | SHA-256 of content for change detection |
 | collection_source | TEXT NOT NULL DEFAULT 'browser' | 'browser', 'api', 'rss' |
 | collection_run_id | TEXT | FK -> collection_runs.id |
-| is_archived | INTEGER NOT NULL DEFAULT 0 | Soft-delete |
-| is_deleted | INTEGER NOT NULL DEFAULT 0 | Hard-delete |
+| is_archived | INTEGER NOT NULL DEFAULT 0 | Soft-hide flag; row retained |
+| is_deleted | INTEGER NOT NULL DEFAULT 0 | Tombstone flag; row and history retained |
 | is_exportable | INTEGER NOT NULL DEFAULT 1 | Include in exports |
+| is_active | INTEGER NOT NULL DEFAULT 1 | Present in the latest completed bookmark scan |
+| last_seen_at | TEXT NULL | Last time this row was observed in that scan |
 | needs_review | INTEGER NOT NULL DEFAULT 1 | Review queue flag |
 | review_note | TEXT NOT NULL DEFAULT '' | User review note |
-| review_state | TEXT NOT NULL DEFAULT 'new' | new, needs-review, approved, excluded, archived, project-candidate |
+| review_state | TEXT NOT NULL DEFAULT 'new' | new, needs-review, approved, excluded, archived, project-candidate, unbookmarked |
 | summary | TEXT NOT NULL DEFAULT '' | Auto-generated summary |
 | why_it_matters | TEXT NOT NULL DEFAULT '' | Auto-generated rationale |
 
@@ -62,7 +64,7 @@ Normalized link data.
 | Column | Type | Notes |
 |--------|------|-------|
 | id | INTEGER PRIMARY KEY | |
-| url | TEXT UNIQUE NOT NULL | Canonical URL |
+| url | TEXT UNIQUE NOT NULL | URL as captured; see normalized_url |
 | normalized_url | TEXT | Without tracking params |
 | domain | TEXT | e.g. "github.com" |
 | title | TEXT | |
@@ -320,6 +322,8 @@ CREATE VIRTUAL TABLE bookmarks_fts USING fts5(
 ```
 
 Triggers keep it in sync with bookmarks INSERT/UPDATE/DELETE.
+
+Search uses this table for BM25 ranking only. The filter is an exact token-boundary scan over tweet text, raw capture, author, enrichment, and outbound links; FTS tokenization is not used as the filter because punctuation-bearing tokens disagree (`c++`, `3.14`).
 
 ## Legacy Columns (v1 schema, read-only migration)
 

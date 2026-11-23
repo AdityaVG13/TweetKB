@@ -8,21 +8,35 @@ COMMANDS = [
         "aliases": ["find", "query"],
         "read": True,
         "json": True,
-        "usage": "tweetkb search QUERY [--from HANDLE] [--category SLUG] [--domain HOST] [--sort rank|saved|posted] [--json] [--open] [--limit N]",
-        "notes": "Offline FTS5 search. Query may include from:handle, cat:slug, link:host, saved:7d.",
+        "usage": "tweetkb search QUERY [--from HANDLE] [--category SLUG] [--domain HOST] [--sort rank|saved|posted] [--saved-after DATE] [--posted-after DATE] [--any] [--json] [--facets] [--open] [--limit N] [--include-inactive]",
+        "notes": "Offline exact-token search with FTS5 BM25 ranking. Query may include from:handle, cat:slug, link:host, saved:7d. --json count is the full match count; returned is the page; --facets adds category/domain/author counts.",
+    },
+    {
+        "name": "list",
+        "read": True,
+        "json": True,
+        "usage": "tweetkb list [QUERY] [--from HANDLE] [--category SLUG] [--domain HOST] [--any] [--has-link] [--links both|tweet|outbound] [--link-kind KINDS] [--explode-links] [--unique-links] [--no-tweet-body] [--title] [--provenance] [--sort rank|saved|posted] [--saved-after DATE] [--posted-after DATE] [--min-confidence N] [--exclude-review] [--limit N] [--format table|csv|md] [--out PATH] [--group-by category|domain] [--all] [--include-inactive] [--bom] [--open] [--json]",
+        "notes": "Row output for sorting, CSV/Markdown export, and unbookmark triage. Active rows only by default; --include-inactive reads the historical archive. --provenance adds membership and last_seen_at. No LLM.",
+    },
+    {
+        "name": "export",
+        "read": False,
+        "json": False,
+        "usage": "tweetkb export --adapter obsidian|logseq|markdown|jsonl|csv|spec --vault PATH [--include-category SLUG] [--exclude-category SLUG] [--exclude-review] [--min-confidence N] [--include-inactive]",
+        "notes": "Writes notes or flat files from local SQLite. Active rows by default; --include-inactive reads the preserved archive. No network.",
     },
     {
         "name": "collect",
         "read": False,
         "json": False,
-        "usage": "tweetkb collect [--all] [--headless] [--limit N]",
-        "notes": "Needs a logged-in Chrome session. Does not need an X password.",
+        "usage": "tweetkb collect [--all] [--stop-at-existing] [--no-stop-at-existing] [--limit N] [--batch-size N] [--reconcile] [--headless] [--normal-chrome] [--allow-chrome-restart] [--apple-events] [--existing-tab] [--stop-after-known N] [--wait SECONDS]",
+        "notes": "Needs a logged-in Chrome session. Does not need an X password. --reconcile requires --all --no-stop-at-existing and marks unscanned rows inactive only after a completed full scan with end-of-feed and bottom-of-page proof.",
     },
     {
         "name": "analyze",
         "read": False,
         "json": False,
-        "usage": "tweetkb analyze [--stage classify|entities|embed|all]",
+        "usage": "tweetkb analyze [--stage classify|entities|embed|all] [--provider NAME] [--limit N] [--changed-only] [--no-changed-only] [--needs-review] [--review-state STATE] [--reviewed] [--include-category SLUG] [--exclude-category SLUG]",
         "notes": "Default provider is local-hash. No LLM. No network.",
     },
     {
@@ -36,7 +50,7 @@ COMMANDS = [
         "name": "digest",
         "read": True,
         "json": True,
-        "usage": "tweetkb digest [--json] [--saved-after DATE]",
+        "usage": "tweetkb digest [--json] [--saved-after DATE] [--limit N] [--include-inactive]",
         "notes": "Categories, outbound domains, authors. Offline. No LLM.",
     },
     {
@@ -94,6 +108,8 @@ USAGE = """tweetkb — local X bookmark knowledge base (offline, no LLM)
 
   tweetkb collect [--all] [--headless]
   tweetkb search QUERY [--from HANDLE] [--category SLUG] [--domain HOST] [--json] [--open]
+  tweetkb list [QUERY] [--format csv|md] [--out PATH] [--links both|tweet|outbound]
+  tweetkb export --adapter obsidian|logseq|markdown|jsonl|csv|spec --vault PATH
   tweetkb digest [--json]
   tweetkb related STATUS_ID [--json]
   tweetkb map --from HANDLE
@@ -108,7 +124,7 @@ USAGE = """tweetkb — local X bookmark knowledge base (offline, no LLM)
 
 Search examples:
   tweetkb search rust
-  tweetkb search 'from:karpathy gpu'
+  tweetkb search 'from:alice gpu'
   tweetkb search mcp --category coding --json
   tweetkb search 'link:github.com'
   tweetkb search rust --sort saved
@@ -147,9 +163,16 @@ The archive is `$XDG_DATA_HOME/tweetkb/bookmarks.sqlite3` (usually
 - `link:host` or `--domain host` filters outbound URLs.
 - `saved:7d` / `saved:2w` or `--saved-after DATE` filters bookmark time (`captured_at`), not tweet age.
 - `--sort rank|saved|posted` (default rank).
-- `--json` writes `{"hits":[...]}` to stdout. Progress and errors go to stderr.
-- Empty results: exit 0, `{"hits":[]}` with `--json`.
+- `--json` writes `{"count":N,"returned":M,"hits":[...]}` to stdout. `count` is the full match set; `--limit` changes only `returned`. Each hit has `matched_fields` and `snippet_field`.
+- `--facets` adds full-set category, domain, and author counts.
+- Empty results: exit 0, `{"count":0,"returned":0,"hits":[]}` with `--json`.
 - `--open [N]` opens the top N tweet URLs in the system browser.
+
+## Export
+
+Use `list` for row/CSV output with links. Use `export` for Obsidian, Logseq,
+Markdown, JSONL, CSV, or the interactive spec. Both default to current
+membership; pass `--include-inactive` to read the preserved archive.
 
 ## Analyze (no LLM)
 
@@ -204,6 +227,7 @@ KNOWN_COMMANDS = [
     "review",
     "graph",
     "search",
+    "list",
     "find",
     "query",
     "doctor",
@@ -251,7 +275,8 @@ def capabilities_json() -> str:
 
 
 def next_payload(stats: dict) -> dict:
-    total = int(stats.get("total") or 0)
+    total = int(stats.get("active", stats.get("total") or 0) or 0)
+    archived = int(stats.get("inactive") or 0)
     categories = stats.get("categories") or {}
     ranked = sorted(
         ((slug, int((info or {}).get("count") or 0)) for slug, info in categories.items()),
@@ -266,7 +291,7 @@ def next_payload(stats: dict) -> dict:
     else:
         suggested.append("tweetkb search QUERY --json --limit 20")
         if top:
-            suggested.append(f"tweetkb search --category {top[0]['slug']} --json --limit 20")
+            suggested.append(f"tweetkb list --category {top[0]['slug']} --limit 20")
         suggested.append("tweetkb analyze --stage classify")
         suggested.append("tweetkb digest --json")
         suggested.append("tweetkb atlas")
@@ -275,6 +300,7 @@ def next_payload(stats: dict) -> dict:
         "offline": True,
         "llm_required": False,
         "total": total,
+        "archived": archived,
         "needs_review": int(stats.get("needs_review") or 0),
         "categories": top,
         "suggested": suggested,

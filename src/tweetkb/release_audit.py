@@ -30,6 +30,10 @@ TRACKED_PATH_DENYLIST = (
     "data/*",
     "obsidian-vault/*",
     "exports/*",
+    "sketches/*",
+    "tests/artifacts/*",
+    "dist/*",
+    "build/*",
     "*.db",
     "*.sqlite",
     "*.sqlite3",
@@ -40,8 +44,7 @@ TRACKED_PATH_DENYLIST = (
 )
 
 HISTORY_PATH_DENYLIST = (
-    "docs/MINIMAX_MASTER_PROMPT.md",
-    "docs/MINIMAX_MASTER_PROMPT_BACKUP.md",
+    "docs/*MASTER_PROMPT*.md",
     "docs/PROMPTS/*",
 )
 
@@ -70,6 +73,9 @@ RUNTIME_PATH_DENYLIST = TRACKED_PATH_DENYLIST + (
     "tweetkb.local.toml",
     ".env",
     ".env.*",
+    ".skill-loop-progress.md",
+    "search-eval*.json",
+    ".search-eval*.json",
 )
 
 ALLOWED_TRACKED_PATHS = {"data/.gitkeep"}
@@ -121,7 +127,7 @@ def scan_paths(root: Path, files: Iterable[Path], denylist: Iterable[str]) -> li
                             rule=rule.name,
                             message=rule.message,
                             line=line_no,
-                            snippet=line.strip()[:160],
+                            snippet=_safe_snippet(rule.name, line),
                         )
                     )
     return violations
@@ -132,7 +138,11 @@ def scan_ignored_runtime_files(root: Path) -> list[Violation]:
     violations: list[Violation] = []
     for rel_path in ignored:
         rel = rel_path.as_posix()
-        if _matches_any(rel, RUNTIME_PATH_DENYLIST):
+        # git status reports an ignored directory as "dist", not "dist/"; a
+        # directory pattern must also be tested with a child suffix.
+        if _matches_any(rel, RUNTIME_PATH_DENYLIST) or _matches_any(
+            rel.rstrip("/") + "/*", RUNTIME_PATH_DENYLIST
+        ):
             violations.append(
                 Violation(
                     path=rel,
@@ -206,8 +216,14 @@ def scan_history(root: Path) -> list[Violation]:
         for line_no, line in enumerate(text.splitlines(), start=1):
             for rule in CONTENT_RULES:
                 if rule.pattern.search(line):
-                    add(path, rule.name, rule.message, line.strip()[:160], line_no)
+                    add(path, rule.name, rule.message, _safe_snippet(rule.name, line), line_no)
     return violations
+
+
+def _safe_snippet(rule: str, line: str) -> str:
+    if rule == "secret-assignment":
+        return "<redacted secret assignment>"
+    return line.strip()[:160]
 
 
 def format_violations(violations: Iterable[Violation]) -> str:

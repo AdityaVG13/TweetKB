@@ -14,16 +14,19 @@ def export_obsidian(
     exclude_categories: set[str] | None = None,
     include_categories: set[str] | None = None,
     exclude_review: bool = False,
+    include_inactive: bool = False,
 ) -> int:
     vault = ensure_dir(Path(vault))
     notes_dir = ensure_dir(vault / "Bookmarks")
     index_dir = ensure_dir(vault / "Topics")
-    rows = store.list_bookmarks()
+    rows = store.list_bookmarks(include_inactive=include_inactive)
     exclude_categories = {c.strip() for c in (exclude_categories or set()) if c.strip()}
     include_categories = {c.strip() for c in (include_categories or set()) if c.strip()}
     count = 0
     by_category: dict[str, list[tuple[str, str]]] = {}
     for row in rows:
+        if not row["is_exportable"]:
+            continue
         if include_categories and row["category"] not in include_categories:
             continue
         if row["category"] in exclude_categories:
@@ -53,7 +56,8 @@ def parse_category_csv(value: str | None) -> set[str]:
 
 def note_filename(row) -> str:
     base = row["summary"] or row["tweet_text"] or row["status_id"]
-    return f"{row['status_id']}-{slugify(base)}.md"
+    status = slugify(str(row["status_id"]), fallback="status")
+    return f"{status}-{slugify(base)}.md"
 
 
 def render_note(row) -> str:
@@ -85,7 +89,7 @@ def render_note(row) -> str:
             row["why_it_matters"] or "",
             "",
             "## Tweet Text",
-            row["tweet_text"] or row["raw_text"] or "",
+            row["tweet_text"] or "",
             "",
             "## Use Cases",
         ]

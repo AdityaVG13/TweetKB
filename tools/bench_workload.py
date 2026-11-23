@@ -28,7 +28,7 @@ def seed(path: Path, n: int) -> None:
     store.init()
     for i in range(n):
         text = TEXTS[i % len(TEXTS)] + f" sample {i}"
-        handle = ("alice", "bob", "carol", "karpathy")[i % 4]
+        handle = ("alice", "bob", "carol", "dave")[i % 4]
         store.upsert_bookmark(
             {
                 "status_url": f"https://x.com/{handle}/status/{10_000_000 + i}",

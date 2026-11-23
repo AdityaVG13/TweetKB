@@ -3,7 +3,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime, timezone
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 # Schema v1: legacy single-table with JSON columns
 SCHEMA_V1 = """
@@ -104,6 +104,8 @@ CREATE TABLE IF NOT EXISTS bookmarks (
   is_archived INTEGER NOT NULL DEFAULT 0,
   is_deleted INTEGER NOT NULL DEFAULT 0,
   is_exportable INTEGER NOT NULL DEFAULT 1,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  last_seen_at TEXT,
   needs_review INTEGER NOT NULL DEFAULT 1,
   review_note TEXT NOT NULL DEFAULT '',
   review_state TEXT NOT NULL DEFAULT 'new',
@@ -491,6 +493,8 @@ def repair_v2(conn: sqlite3.Connection) -> None:
             "is_archived": "INTEGER NOT NULL DEFAULT 0",
             "is_deleted": "INTEGER NOT NULL DEFAULT 0",
             "is_exportable": "INTEGER NOT NULL DEFAULT 1",
+            "is_active": "INTEGER NOT NULL DEFAULT 1",
+            "last_seen_at": "TEXT",
             "needs_review": "INTEGER NOT NULL DEFAULT 1",
             "review_note": "TEXT NOT NULL DEFAULT ''",
             "review_state": "TEXT NOT NULL DEFAULT 'new'",
@@ -724,13 +728,13 @@ def migrate_to_v2(conn: sqlite3.Connection) -> None:
 
 
 def init_fresh(conn: sqlite3.Connection) -> None:
-    """Initialize a fresh v2 database."""
+    """Initialize a fresh database at the current schema version."""
     conn.executescript(SCHEMA_V2)
     conn.executemany(
         "INSERT OR IGNORE INTO categories(slug, label, description, export_default, review_default) VALUES (?, ?, ?, ?, ?)",
         CATEGORY_SEED,
     )
-    apply_migration(conn, SCHEMA_VERSION, "fresh init v4")
+    apply_migration(conn, SCHEMA_VERSION, "fresh init v5")
     conn.commit()
 
 
@@ -749,6 +753,19 @@ def migrate_to_v4(conn: sqlite3.Connection) -> None:
     repair_v2(conn)
     if get_schema_version(conn) < 4:
         apply_migration(conn, 4, "add analysis state")
+    conn.commit()
+
+
+def migrate_to_v5(conn: sqlite3.Connection) -> None:
+    """Track live bookmark membership separately from the historical archive."""
+    repair_v2(conn)
+    columns = set(_table_columns(conn, "bookmarks"))
+    if "is_active" not in columns:
+        conn.execute("ALTER TABLE bookmarks ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1")
+    if "last_seen_at" not in columns:
+        conn.execute("ALTER TABLE bookmarks ADD COLUMN last_seen_at TEXT")
+    if get_schema_version(conn) < 5:
+        apply_migration(conn, 5, "add active bookmark state")
     conn.commit()
 
 
@@ -777,4 +794,6 @@ def migrate(conn: sqlite3.Connection) -> None:
         migrate_to_v3(conn)
     if get_schema_version(conn) < 4:
         migrate_to_v4(conn)
+    if get_schema_version(conn) < 5:
+        migrate_to_v5(conn)
     repair_v2(conn)

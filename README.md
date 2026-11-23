@@ -14,8 +14,8 @@ search, classify, enrich, review, and export. It reads from your logged-in
 browser, stores everything in local SQLite, and writes portable notes for
 Obsidian, Logseq, Markdown, JSONL, CSV, or a searchable HTML analysis spec.
 
-It ships with no bookmark database, never uploads your archive, and never needs
-your X/Twitter password.
+It ships with no bookmark database and never needs your X/Twitter password.
+Nothing is uploaded to a cloud provider unless you explicitly enable one.
 
 | From saved bookmarks | To usable knowledge |
 | --- | --- |
@@ -72,7 +72,7 @@ uv run ruff check .
 | Search the local archive | `tweetkb search "query"` |
 | Instrument TUI | `tweetkb tui` |
 | Classify and analyze selected slices | `tweetkb analyze --stage all` |
-| Capture full posts, links, and thread context | `tweetkb enrich --apple-events` |
+| Capture bookmark text, links, and thread context | `tweetkb enrich --apple-events` |
 | Export an interactive analysis bundle | `tweetkb analyze-export --adapter spec --vault ./exports/spec` |
 | Review or exclude low-confidence items | `tweetkb review list` or `tweetkb serve` |
 
@@ -93,7 +93,7 @@ maintenance, documentation, testing, screenshots, and future open-source work.
 TweetKB is built around a simple rule: your bookmark archive stays yours.
 
 - The repository tracks only `data/.gitkeep`, not a database.
-- Runtime data stays under `data/` by default and is ignored by git.
+- Runtime data lives in the user data directory (or `data/` in a checkout) and is ignored by git.
 - Export folders such as `obsidian-vault/` and `exports/` are ignored.
 - Browser profiles, cookies, `.env`, and local config files are ignored.
 - Collection is read-only. It scrolls and reads visible bookmark content.
@@ -176,7 +176,8 @@ Open the local review UI:
 tweetkb serve
 ```
 
-Then open `http://127.0.0.1:8765`.
+Then open `http://127.0.0.1:8765`. The UI has no login and binds to loopback
+by default; keep it there unless you put authentication in front of it.
 
 ## Collection modes
 
@@ -188,8 +189,9 @@ tweetkb collect --all
 tweetkb collect --headless --limit 200
 ```
 
-`--headless` copies session files from your Chrome profile into `data/chrome-profile/`
-and launches a separate background Chrome. Your daily browser is left alone.
+`--headless` copies session files from your Chrome profile into a `chrome-profile/`
+directory beside the database (inside `data/` in a checkout), launches a separate
+background Chrome, and removes the copy after the run. Your daily browser is left alone.
 
 Incremental `--all` skips a prefix of already-saved tweets (re-bookmarks at the
 top) and stops only after `--stop-after-known` already-saved tweets in a row at
@@ -198,8 +200,10 @@ post today still puts it at the top. `--no-stop-at-existing` does a full rescan.
 
 If Chrome is on `/i/bookmarks`, that old alias still works. The live page is `/i/history`.
 
-Browser-Harness and `--normal-chrome` remain available. `--normal-chrome` may
-restart Chrome with remote debugging; that is no longer the default.
+Browser-Harness and `--normal-chrome` remain available. By default `--normal-chrome`
+drives your already-running Chrome and never restarts it; if remote debugging is
+unavailable it falls back to Apple Events. Add `--allow-chrome-restart` to permit
+closing and reopening Chrome with remote debugging; save open work first.
 
 For Apple Events mode, Chrome must allow JavaScript from Apple Events.
 
@@ -270,6 +274,9 @@ analysis sections, captured thread/link context, entities, tags, and visible
 media metadata. It is meant for browsing the analysis as an interactive local
 spec instead of reading plain Markdown files.
 
+Adapter exports use current membership by default. Add `--include-inactive` to
+include rows preserved from an earlier bookmark scan.
+
 ## How analysis documents are built
 
 TweetKB builds exports from the local SQLite database:
@@ -290,9 +297,10 @@ TweetKB builds exports from the local SQLite database:
 4. Export turns the stored analysis into the selected format. Markdown/Obsidian
    write note files. `spec` writes one interactive HTML analysis bundle.
 
-Images are not downloaded, OCRed, or semantically analyzed yet. The spec export
-can show image URLs/alt text captured during enrichment, but the current analysis
-model is text/link/context based.
+No separate OCR engine is used, and images are not stored as binary assets.
+Vision providers can describe or transcribe visible image text; metadata stores
+alt text only; `media-export` downloads images for manual review. The spec export
+can show image URLs and alt text captured during enrichment.
 
 ## Search
 
@@ -300,7 +308,7 @@ Offline. No LLM.
 
 ```bash
 tweetkb search rust
-tweetkb search 'from:karpathy gpu'
+tweetkb search 'from:alice gpu'
 tweetkb search mcp --category coding --json --limit 20
 tweetkb search 'link:github.com'
 tweetkb search rust --sort saved
@@ -309,14 +317,16 @@ tweetkb search rust --open
 tweetkb find nomic --json
 tweetkb digest --json
 tweetkb related STATUS_ID --json
-tweetkb map --from doodlestein
+tweetkb map --from alice
 tweetkb atlas
 tweetkb tui
 ```
 
 `related` lists bookmarks that share an exact URL, a domain, or an author. Category overlap is opt-in (`--kinds cat`). These are facts in SQLite, not embedding similarity. `map --from HANDLE` is ASCII geography for one author. `atlas` writes a static local HTML map (`exports/atlas.html`) — packed categories, no force-directed layout, no server.
 
-FTS5 ranks by BM25, then recency. Tokens are AND. `from:handle` / `--from` filters author. `cat:slug` / `--category` filters the primary classification. `link:host` / `--domain` filters outbound URLs. `saved:7d` / `--saved-after` filters bookmark time (`captured_at`), not tweet age. `--sort rank|saved|posted`. `--json` writes `{"hits":[...]}` to stdout. Empty results exit 0. An empty query exits 2. Commands other than `init`/`migrate` fail if the database does not exist yet.
+Search uses exact token matching over tweet text, raw capture, author handle, enrichment text, and outbound links; SQLite FTS5 supplies the BM25 ranking signal. Matching is kept separate from ranking because FTS tokenization disagrees with punctuation-bearing tokens such as `c++` and `3.14`. Tokens are AND by default; `--any` matches any token. `from:handle` / `--from` filters author. `cat:slug` / `--category` filters the primary classification. `link:host` / `--domain` filters outbound URLs. `saved:7d` / `--saved-after` filters bookmark time (`captured_at`), not tweet age. `--sort rank|saved|posted`. `--json` reports `count` (all matches), `returned` (the page), each hit's `matched_fields`, `snippet_field`, `is_active`, and `last_seen_at`, and optional `--facets` counts; `--limit` changes only the page. `list` reuses these filters and adds row/CSV/Markdown output, `--has-link`, `--no-tweet-body`, `--links both|tweet|outbound`, and `--provenance` (`membership`, `last_seen_at`). `search`, `list`, and `digest` default to rows present in the latest completed scan; `stats` reports both total and active. `search --include-inactive`, `list --include-inactive`, and `digest --include-inactive` open the preserved archive. Empty results exit 0. An empty query exits 2. Database-reading commands fail if the database does not exist yet; `init` and `migrate` create or upgrade it.
+
+For a private regression corpus, capture counts and top IDs from the current database with `tweetkb benchmark --stage search --write-eval data/search-eval.json`; check it later with `tweetkb benchmark --stage search --eval data/search-eval.json`. The eval file contains archive-derived material and stays out of git. A drift exits nonzero. Pass `--eval-query` (repeatable) and `--eval-limit` to choose the cases.
 
 Agents should start with:
 
@@ -392,7 +402,11 @@ Run this before publishing source or building artifacts:
 tweetkb release-audit
 ```
 
-For a local folder that may contain ignored databases or vault exports:
+Before publishing a new public repository, also run `tweetkb release-audit --history`.
+That check is separate because old commits can retain removed private files even
+when the tracked tree is clean.
+
+For a local folder that may contain ignored databases, vault exports, design mockups, or build artifacts:
 
 ```bash
 tweetkb release-audit --strict-worktree

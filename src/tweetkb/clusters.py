@@ -7,19 +7,30 @@ from typing import Any
 from .util import slugify
 
 
-def generate_clusters(store, min_size: int = 3, min_confidence: float = 0.4) -> dict[str, Any]:
+def generate_clusters(
+    store, min_size: int = 3, min_confidence: float = 0.4, *, active_only: bool = True
+) -> dict[str, Any]:
     """Generate topic clusters from classified bookmarks."""
     now = datetime.now(timezone.utc).isoformat()
+
+    # Clusters are derived data. Clear the previous heuristic membership so a
+    # rerun reflects the current classifications instead of accumulating stale
+    # memberships beside the new ones.
+    store.conn.execute(
+        """DELETE FROM cluster_members
+           WHERE cluster_id IN (SELECT id FROM clusters WHERE method = 'heuristic')"""
+    )
 
     # Get all classified bookmarks grouped by primary category
     bookmarks_by_cat: dict[str, list[dict]] = defaultdict(list)
 
+    active = " AND b.is_active = 1" if active_only else ""
     rows = store.conn.execute(
-        """
+        f"""
         SELECT b.id, b.tweet_text, c.category_slug, c.confidence
         FROM bookmarks b
         JOIN classifications c ON c.bookmark_id = b.id AND c.is_primary = 1
-        WHERE b.is_deleted = 0 AND c.confidence >= ?
+        WHERE b.is_deleted = 0{active} AND c.confidence >= ?
         """,
         (min_confidence,),
     ).fetchall()

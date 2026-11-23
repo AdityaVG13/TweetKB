@@ -12,39 +12,61 @@ RATE_LIMIT_MARKERS = (
 RUNNER_JS = r"""
 (() => {
   if (window.__tweetkbRunner && window.__tweetkbRunner.running) return 'already';
-  const state = {running: true, seen: {}, order: [], rateLimited: false};
+  const state = {running: true, seen: {}, order: [], rateLimited: false, metrics: {}};
   const harvest = () => {
     const textOf = (node) => node ? (node.innerText || node.textContent || '').trim() : '';
     const abs = (href) => { try { return new URL(href, location.origin).href; } catch (_) { return href || ''; } };
     Array.from(document.querySelectorAll('article')).forEach((article) => {
+      if (!article.querySelector('[data-testid="removeBookmark"]')) return;
       const links = Array.from(article.querySelectorAll('a[href]')).map(a => abs(a.getAttribute('href'))).filter(Boolean);
-      const statusUrl = links.find(h => /\/status\/\d+/.test(h)) || '';
+      const time = article.querySelector('time');
+      const timeLink = time ? time.closest('a[href]') : null;
+      const statusUrl = timeLink ? abs(timeLink.getAttribute('href')) : (links.find(h => /\/status\/\d+/.test(h)) || '');
       const statusMatch = statusUrl.match(/\/status\/(\d+)/);
       const userName = article.querySelector('[data-testid="User-Name"]');
       const userText = textOf(userName);
       const handleMatch = userText.match(/@([A-Za-z0-9_]+)/);
-      const tweetText = Array.from(article.querySelectorAll('[data-testid="tweetText"]')).map(textOf).filter(Boolean).join('\n\n');
-      const time = article.querySelector('time');
+      // X nests quote-tweet bodies in the same article. role=link on an
+      // ancestor marks that nested body; do not append it to the saved post.
+      const tweetText = Array.from(article.querySelectorAll('[data-testid="tweetText"]'))
+        .filter((node) => !node.closest('[role="link"]'))
+        .map(textOf)
+        .filter(Boolean)
+        .join('\n\n');
       const item = {
         status_url: statusUrl,
         status_id: statusMatch ? statusMatch[1] : '',
         author_name: userText.split('\n')[0] || '',
         author_handle: handleMatch ? handleMatch[1] : '',
         tweet_text: tweetText,
-        raw_text: '',
+        raw_text: textOf(article),
         created_at: time ? (time.getAttribute('datetime') || '') : '',
         links: Array.from(new Set(links)).filter(h => !h.includes('/analytics'))
       };
-      if (item.status_id && item.tweet_text && !state.seen[item.status_id]) {
+      if (item.status_id && !state.seen[item.status_id]) {
         state.order.push(item.status_id);
         state.seen[item.status_id] = item;
       }
     });
   };
+  const measure = () => {
+    const candidates = [document.scrollingElement, document.querySelector('[data-testid="primaryColumn"]')]
+      .filter((node) => node && node.scrollHeight > node.clientHeight + 8);
+    const pageHeight = Math.max(document.documentElement.scrollHeight || 0, (document.body && document.body.scrollHeight) || 0);
+    const pageBottom = (window.scrollY || window.pageYOffset || 0) + window.innerHeight >= pageHeight - 12;
+    const atBottom = candidates.some((node) => node.scrollTop + node.clientHeight >= node.scrollHeight - 12) || pageBottom;
+    return {
+      scroll_y: Math.round(window.scrollY || window.pageYOffset || 0),
+      scroll_height: candidates.length ? Math.max(...candidates.map((node) => node.scrollHeight)) : pageHeight,
+      client_height: candidates.length ? Math.max(...candidates.map((node) => node.clientHeight)) : window.innerHeight,
+      visible_articles: document.querySelectorAll('article').length,
+      at_bottom: !!atBottom
+    };
+  };
   const tick = () => {
     if (!state.running) return;
     const wall = (document.body && document.body.innerText || '').toLowerCase();
-    if (wall.includes('looks like it might be automated') || wall.includes('you are rate limited') || wall.includes('rate limit exceeded')) {
+    if (wall.includes('looks like it might be automated') || wall.includes('you are rate limited') || wall.includes('sorry, you are rate limited') || wall.includes('rate limit exceeded')) {
       state.rateLimited = true;
       state.running = false;
       return;
@@ -55,6 +77,7 @@ RUNNER_JS = r"""
     if (last) last.scrollIntoView({block: 'end', inline: 'nearest'});
     const col = document.querySelector('[data-testid="primaryColumn"]') || document.scrollingElement;
     if (col && col !== last) col.scrollBy(0, 1400);
+    state.metrics = measure();
     const n = state.order.length;
     const burstPause = n > 0 && n % 80 === 0 ? (4000 + Math.random() * 4000) : 0;
     setTimeout(tick, 900 + Math.random() * 900 + burstPause);
@@ -78,6 +101,7 @@ SNAPSHOT_JS = r"""
     rate_limited: !!s.rateLimited,
     running: !!s.running,
     total: s.order.length,
+    metrics: s.metrics || {},
     items: ids.map((id) => s.seen[id]).filter(Boolean)
   });
 })()
@@ -106,6 +130,9 @@ def parse_snapshot(raw: str) -> dict:
     items = payload.get("items") or []
     if not isinstance(items, list):
         items = []
+    metrics = payload.get("metrics")
+    if not isinstance(metrics, dict):
+        metrics = {}
     return {
         "ok": bool(payload.get("ok")),
         "items": items,
@@ -113,6 +140,11 @@ def parse_snapshot(raw: str) -> dict:
         "running": bool(payload.get("running")),
         "total": int(payload.get("total") or 0),
         "reason": str(payload.get("reason") or ""),
+        "at_bottom": bool(metrics.get("at_bottom")),
+        "scroll_y": int(metrics.get("scroll_y") or 0),
+        "scroll_height": int(metrics.get("scroll_height") or 0),
+        "client_height": int(metrics.get("client_height") or 0),
+        "visible_articles": int(metrics.get("visible_articles") or 0),
     }
 
 

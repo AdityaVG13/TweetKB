@@ -6,7 +6,7 @@ from conftest import add_bookmark
 
 from tweetkb.cli import main
 from tweetkb.db import Store
-from tweetkb.search import _token_count, search_bookmarks
+from tweetkb.search import _token_count, parse_query, query_tokens, search_bookmarks
 
 
 def test_token_count_uses_ascii_word_boundaries():
@@ -18,6 +18,40 @@ def test_token_count_uses_ascii_word_boundaries():
     assert _token_count("é rust", "rust") == 1
     assert _token_count("aaa", "aa") == 0
     assert _token_count("aa aa", "aa") == 2
+
+
+def test_query_tokens_keeps_technology_hashes_and_strips_hashtag_markers():
+    assert query_tokens("C# and #rust") == ["C#", "and", "rust"]
+
+
+def test_category_filter_requires_a_word_boundary():
+    parsed = parse_query("bobcat:tools")
+    assert parsed.categories == []
+    assert parsed.tokens == ["bobcat", "tools"]
+    assert parse_query("cat:tools").categories == ["tools"]
+
+
+def test_search_rejects_a_malformed_saved_after_date(db_path, capsys):
+    try:
+        main(["--db", str(db_path), "search", "rust", "--saved-after", "not-a-date"])
+    except SystemExit as exc:
+        assert exc.code == 2
+    else:
+        raise AssertionError("malformed --saved-after should exit 2")
+    assert "expected YYYY-MM-DD" in capsys.readouterr().err
+
+
+def test_search_keeps_hash_in_technology_names(store):
+    add_bookmark(store, "11", "C# generics and LINQ", handle="dotnet")
+    add_bookmark(store, "22", "C language pointers", handle="clang")
+
+    assert [hit.status_id for hit in search_bookmarks(store, "C#")] == ["11"]
+
+
+def test_search_still_treats_a_leading_hash_as_a_hashtag_marker(store):
+    add_bookmark(store, "11", "learning about rust ownership", handle="alice")
+
+    assert [hit.status_id for hit in search_bookmarks(store, "#rust")] == ["11"]
 
 
 def test_search_returns_the_bookmark_whose_tweet_text_contains_the_query(store):
@@ -32,13 +66,13 @@ def test_search_returns_the_bookmark_whose_tweet_text_contains_the_query(store):
 
 
 def test_search_finds_tokens_in_author_handle(store):
-    add_bookmark(store, "11", "hello world", handle="karpathy")
+    add_bookmark(store, "11", "hello world", handle="handleuser")
     add_bookmark(store, "22", "hello world", handle="alice")
 
-    hits = search_bookmarks(store, "karpathy")
+    hits = search_bookmarks(store, "handleuser")
 
     assert [hit.status_id for hit in hits] == ["11"]
-    assert "karpathy" in hits[0].snippet.lower()
+    assert "handleuser" in hits[0].snippet.lower()
 
 
 def test_search_finds_text_only_present_in_enrichment(store):
@@ -125,6 +159,15 @@ def test_from_query_filters_author_and_keeps_other_authors_out(store):
     assert [hit.status_id for hit in hits] == ["11"]
 
 
+def test_from_query_accepts_at_prefixed_handle(store):
+    add_bookmark(store, "11", "rust compiler notes", handle="alice")
+    add_bookmark(store, "22", "rust compiler notes", handle="bob")
+
+    hits = search_bookmarks(store, "from:@alice rust")
+
+    assert [hit.status_id for hit in hits] == ["11"]
+
+
 def test_category_filter_excludes_other_primary_categories(store):
     coding = add_bookmark(store, "11", "sqlite fts search", handle="alice")
     add_bookmark(store, "22", "sqlite fts search", handle="bob")
@@ -167,7 +210,10 @@ def test_search_cli_json_is_parseable_and_empty_hits_exit_zero(db_path, capsys):
     code = main(["--db", str(db_path), "search", "zzzz-no-such-token", "--json"])
     captured = capsys.readouterr()
     assert code == 0
-    assert json.loads(captured.out) == {"count": 0, "hits": []}
+    payload = json.loads(captured.out)
+    assert payload["count"] == 0
+    assert payload["returned"] == 0
+    assert payload["hits"] == []
 
 
 def test_find_is_an_alias_for_search(db_path, capsys):

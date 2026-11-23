@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import re
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 STATUS_RE = re.compile(r"(?:x\.com|twitter\.com)/([^/\s]+)/status/(\d+)")
 ANY_STATUS_RE = re.compile(r"/status/(\d+)")
@@ -30,6 +30,49 @@ def normalize_status_url(url: str | None, handle: str | None = None, status_id: 
     return f"https://x.com/{clean_handle}/status/{sid}"
 
 
+# Query parameters that only describe how a visitor arrived, never the target.
+TRACKING_PARAMS = {
+    "fbclid",
+    "gclid",
+    "igshid",
+    "mc_cid",
+    "mc_eid",
+    "ref",
+    "ref_src",
+    "ref_url",
+    "source",
+}
+
+
+def normalize_link_url(url: str | None) -> str:
+    """Strip fragments and known tracking parameters from a destination URL."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return raw
+    if not parsed.scheme or not parsed.netloc:
+        return raw
+    query = [
+        (key, value)
+        for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+        if key.lower() not in TRACKING_PARAMS
+        and not key.lower().startswith(("utm_", "ref_", "mc_"))
+    ]
+    return urlunparse(
+        (
+            parsed.scheme,
+            parsed.netloc,
+            parsed.path,
+            parsed.params,
+            urlencode(query, doseq=True),
+            "",
+        )
+    )
+
+
 def slugify(value: str, fallback: str = "bookmark") -> str:
     value = value.strip().lower()
     value = re.sub(r"https?://", "", value)
@@ -49,7 +92,9 @@ def ensure_dir(path: Path) -> Path:
 
 def link_domain(url: str) -> str:
     try:
-        return urlparse(url).netloc.lower().removeprefix("www.")
+        # hostname strips userinfo and ports; netloc would leak credentials
+        # into categories, filters, and exported rows.
+        return (urlparse(url).hostname or "").lower().removeprefix("www.")
     except Exception:
         return ""
 

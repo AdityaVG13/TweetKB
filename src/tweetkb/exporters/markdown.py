@@ -13,13 +13,14 @@ def export_markdown(
     exclude_categories: set[str] | None = None,
     exclude_review: bool = False,
     min_confidence: float = 0.0,
+    include_inactive: bool = False,
 ) -> tuple[int, int]:
     """Export bookmarks as generic Markdown (no Obsidian/Logseq specific syntax)."""
     out_dir = Path(out_dir)
     bookmarks_dir = ensure_dir(out_dir / "bookmarks")
     topics_dir = ensure_dir(out_dir / "topics")
 
-    bookmarks = store.list_bookmarks()
+    bookmarks = store.list_bookmarks(include_inactive=include_inactive)
     include_categories = {c.strip() for c in (include_categories or set()) if c.strip()}
     exclude_categories = {c.strip() for c in (exclude_categories or set()) if c.strip()}
 
@@ -31,6 +32,9 @@ def export_markdown(
         bookmark_id = int(row["id"])
 
         if row["is_deleted"]:
+            skipped += 1
+            continue
+        if not row["is_exportable"]:
             skipped += 1
             continue
 
@@ -50,7 +54,7 @@ def export_markdown(
             skipped += 1
             continue
 
-        filename = f"{row['status_id']}-{slugify(row['summary'] or row['tweet_text'][:50])}.md"
+        filename = f"{slugify(str(row['status_id']), fallback='status')}-{slugify(row['summary'] or row['tweet_text'][:50])}.md"
         file_path = bookmarks_dir / filename
         file_path.write_text(_render_md(store, row, classifs), encoding="utf-8")
         exported += 1
@@ -101,7 +105,7 @@ def _render_md(store, row, classifs) -> str:
     if row["summary"]:
         lines.extend(["## Summary", row["summary"], ""])
 
-    lines.extend(["## Tweet", row["tweet_text"] or row["raw_text"] or "", ""])
+    lines.extend(["## Tweet", row["tweet_text"] or "", ""])
 
     if row["why_it_matters"]:
         lines.extend(["## Why It Matters", row["why_it_matters"], ""])

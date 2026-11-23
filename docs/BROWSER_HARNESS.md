@@ -3,11 +3,12 @@
 TweetKB collects bookmarks by reading your logged-in browser. It does not ask for
 your X/Twitter password, browser cookies, or API tokens.
 
-The default collector expects `browser-harness` on `PATH`. It is deterministic
-CDP automation, not an AI browser agent. It runs a fixed JavaScript extractor
-through local Browser-Harness and does not use an LLM model, Browser Use cloud
-browser, or paid API. `BROWSER_USE_API_KEY` is only needed if you separately use
-Browser-Harness cloud browsers or profile sync.
+The default interactive collector uses Apple Events against your already-running
+Chrome. Browser-Harness is optional. It is deterministic CDP automation, not an
+AI browser agent: it runs a fixed JavaScript extractor through local
+Browser-Harness and does not use an LLM model, Browser Use cloud browser, or paid
+API. `BROWSER_USE_API_KEY` is only needed if you separately use Browser-Harness
+cloud browsers or profile sync.
 
 ## Install
 
@@ -76,7 +77,10 @@ tweetkb chrome-debug
 tweetkb collect --normal-chrome --existing-tab --limit 100
 ```
 
-Chrome may ask you to allow remote debugging once.
+`--normal-chrome` on its own drives an already-running Chrome and never restarts
+it; if CDP is unavailable it falls back to Apple Events. `tweetkb chrome-debug`
+or `collect --normal-chrome --allow-chrome-restart` closes and reopens Chrome
+with remote debugging, so save open work first.
 
 Default managed profile:
 
@@ -122,8 +126,9 @@ Common fixes:
 ## Privacy
 
 TweetKB only stores collected data in your local SQLite database. By default that
-database lives in `data/bookmarks.sqlite3`, and `data/` is ignored by git except
-for `data/.gitkeep`.
+database lives in the user data directory (`$XDG_DATA_HOME/tweetkb/bookmarks.sqlite3`);
+in a source checkout with `./data/`, it uses `data/bookmarks.sqlite3`. Runtime
+data is ignored by git except for `data/.gitkeep`.
 
 The public repository and GitHub source archives do not include a bookmark
 database.

@@ -162,8 +162,14 @@ DOMAIN_CATEGORY_BOOSTS = {
     "github.com/llama": {"models": 2},
     "github.com/gpt": {"models": 2},
     "youtube.com": {"video": 1},
-    "twitter.com": {"misc": -1},
-    "x.com": {"misc": -1},
+}
+
+# X/Twitter links captured in a bookmark are almost always navigation or the
+# saved post's own media. They are not topical evidence, so they must neither
+# boost nor penalize a category.
+NOISE_DOMAINS = {
+    "x.com", "www.x.com", "twitter.com", "www.twitter.com", "t.co",
+    "pic.twitter.com", "mobile.twitter.com", "help.x.com",
 }
 
 WORD_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9_+-]{1,}")
@@ -204,6 +210,8 @@ def _domain_hits(links: tuple[str, ...]) -> tuple[tuple[str, float, str], ...]:
     out: list[tuple[str, float, str]] = []
     for url in links:
         domain = link_domain(url)
+        if domain in NOISE_DOMAINS:
+            continue
         boosts = DOMAIN_CATEGORY_BOOSTS.get(domain)
         if not boosts:
             continue
@@ -328,11 +336,10 @@ def top_terms(text: str, limit: int = 5) -> list[str]:
 
 
 def domain_tags(links: list[str] | tuple[str, ...]) -> list[str]:
-    noise = {"x.com", "twitter.com", "t.co", "pic.twitter.com", "mobile.twitter.com", "help.x.com"}
     tags: list[str] = []
     for url in links:
         domain = link_domain(url)
-        if not domain or domain in noise:
+        if not domain or domain in NOISE_DOMAINS:
             continue
         head = domain.split(".")[0]
         if head in {"www", "x"}:

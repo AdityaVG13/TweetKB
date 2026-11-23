@@ -80,7 +80,6 @@ def _media_records(store, limit: int | None = None) -> list[dict[str, Any]]:
           b.status_url,
           b.author_handle,
           b.tweet_text,
-          b.raw_text,
           ce.metadata_json
         FROM bookmarks b
         JOIN content_enrichments ce ON ce.bookmark_id = b.id
@@ -116,7 +115,6 @@ def _media_records(store, limit: int | None = None) -> list[dict[str, Any]]:
                     "status_url": row["status_url"],
                     "author_handle": row["author_handle"] or "",
                     "tweet_text": row["tweet_text"] or "",
-                    "raw_text": row["raw_text"] or "",
                     "media_index": media_index,
                     "url": url,
                     "alt": str(media.get("alt") or ""),

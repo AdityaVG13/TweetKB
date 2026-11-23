@@ -4,9 +4,10 @@ import re
 from urllib.parse import urlparse
 
 UI_LINE_RE = re.compile(
-    r"^(reply|reposts?|likes?|views?|bookmark|bookmarks|follow|following|show more|"
-    r"show replies|translate post|from |promoted|ad\b|relevant people|"
-    r"you might like|subscribe| grok|ask grok).*$",
+    r"^(?:reply|reposts?|likes?|views?|bookmarks?|follow|following|show more|"
+    r"show replies|show more replies|translate post|promoted|ad|relevant people|"
+    r"you might like|subscribe|grok|ask grok)\s*$|"
+    r"^from\s+[A-Za-z0-9.-]+\.[A-Za-z]{2,}\s*$",
     re.I,
 )
 STATUS_LINK_RE = re.compile(r"(?:x\.com|twitter\.com)/[^/]+/status/\d+", re.I)
@@ -72,6 +73,16 @@ def _plausible_http_url(url: str) -> bool:
     return True
 
 
+def clean_captured_body(text: str) -> str:
+    """Normalize a body captured from a tweetText node.
+
+    The node contains the post, not X's surrounding chrome. Preserve exact
+    lines such as "Reply", "2026", or "Likes are useful"; cleaning them as UI
+    labels here silently truncates legitimate posts.
+    """
+    return "\n".join(line.strip() for line in (text or "").splitlines() if line.strip()).strip()
+
+
 def clean_tweet_text(text: str) -> str:
     """Keep the post body. Drop X chrome that leaks out of article.innerText."""
     lines = [line.strip() for line in (text or "").splitlines()]
@@ -113,29 +124,38 @@ def outbound_links(links: list[str] | tuple[str, ...], status_url: str = "") -> 
         if host in {"t.co", "pic.twitter.com", "help.x.com"}:
             continue
         if host in {"x.com", "twitter.com", "mobile.twitter.com"}:
-            if "/analytics" in path or "/i/bookmarks" in path or "/i/history" in path or path in {"/", "/home", "/explore", "/notifications"}:
-                continue
-            if path.startswith("/search") or path.startswith("/i/flow") or path.startswith("/intent/"):
-                continue
-            if status_id and f"/status/{status_id}" in path and "/photo" not in path and "/video" not in path:
-                continue
-            if re.fullmatch(r"/[^/]+", path or ""):
-                continue
+            own_status_path = bool(
+                status_id and re.search(rf"/status/{re.escape(status_id)}(?=/|$)", path)
+            )
+            # X links are navigation unless they are the saved post's own
+            # media. Keep those media links for media lists; drop profiles,
+            # hashtags, analytics, quote/thread permalinks, and settings.
+            if own_status_path and ("/photo" in path or "/video" in path):
+                seen.add(url)
+                out.append(url)
+            continue
         seen.add(url)
         out.append(url)
     return out
 
 
 def normalize_collected_item(item: dict) -> dict | None:
-    status_url = (item.get("status_url") or item.get("url") or "").strip()
-    status_id = (item.get("status_id") or "").strip()
+    status_url = str(item.get("status_url") or item.get("url") or "").strip()
+    status_id = str(item.get("status_id") or "").strip()
     if not status_id:
         match = re.search(r"/status/(\d+)", status_url)
         status_id = match.group(1) if match else ""
-    tweet_text = clean_tweet_text(item.get("tweet_text") or item.get("text") or "")
-    if not tweet_text:
+    if "tweet_text" in item:
+        captured_body = item.get("tweet_text") or ""
+        tweet_text = clean_captured_body(captured_body)
+    elif "text" in item:
+        captured_body = item.get("text") or ""
+        tweet_text = clean_captured_body(captured_body)
+    else:
+        # Legacy captures have no body field; raw_text includes author/date/
+        # action chrome, so apply the narrower UI-aware cleaner to it.
         tweet_text = clean_tweet_text(item.get("raw_text") or "")
-    if not status_id or not tweet_text:
+    if not status_id:
         return None
     handle = (item.get("author_handle") or item.get("handle") or "").lstrip("@")
     name = item.get("author_name") or ""

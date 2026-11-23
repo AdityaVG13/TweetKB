@@ -39,3 +39,40 @@ def test_generate_clusters_skips_low_confidence(store):
     result = generate_clusters(store, min_size=1, min_confidence=0.4)
 
     assert result["bookmarks_clustered"] == 0
+
+
+def test_generate_clusters_replaces_stale_membership(store):
+    ids = [
+        add_bookmark(store, str(i), f"post {i}")
+        for i in range(1, 4)
+    ]
+    for bookmark_id in ids:
+        store.set_classifications(
+            bookmark_id,
+            [{"slug": "coding", "confidence": 0.9, "method": "keyword"}],
+            "coding",
+            0.9,
+        )
+    generate_clusters(store, min_size=3, min_confidence=0.4)
+    first = store.conn.execute(
+        "SELECT cluster_id FROM cluster_members WHERE bookmark_id = ?", (ids[0],)
+    ).fetchone()
+    assert first is not None
+
+    store.set_classifications(
+        ids[0],
+        [{"slug": "papers", "confidence": 0.9, "method": "keyword"}],
+        "papers",
+        0.9,
+    )
+    generate_clusters(store, min_size=3, min_confidence=0.4)
+    memberships = store.conn.execute(
+        "SELECT cluster_id FROM cluster_members WHERE bookmark_id = ?", (ids[0],)
+    ).fetchall()
+    old = store.conn.execute(
+        "SELECT 1 FROM cluster_members WHERE cluster_id = ? AND bookmark_id = ?",
+        (int(first["cluster_id"]), ids[0]),
+    ).fetchone()
+
+    assert len(memberships) == 1
+    assert old is None

@@ -30,7 +30,22 @@ def test_poll_slows_when_the_feed_stops_adding_tweets():
     assert poll_seconds(added=0, empty_polls=2) >= 12
 
 
+def test_snapshot_parser_carries_bottom_proof():
+    payload = parse_snapshot(
+        '{"ok": true, "rate_limited": false, "total": 1, "metrics": '
+        '{"at_bottom": true, "scroll_y": 1200, "scroll_height": 1300, "client_height": 100, '
+        '"visible_articles": 4}, "items": []}'
+    )
+    assert payload["at_bottom"] is True
+    assert payload["scroll_y"] == 1200
+    assert payload["scroll_height"] == 1300
+    assert payload["visible_articles"] == 4
+
+
 def test_in_page_runner_scrolls_with_settimeout_not_python_ticks():
     assert "setTimeout" in RUNNER_JS
     assert "scrollIntoView" in RUNNER_JS
-    assert "removeBookmark" not in RUNNER_JS
+    assert "removeBookmark" in RUNNER_JS
+    assert "closest('[role=\"link\"]')" in RUNNER_JS
+    assert "time.closest('a[href]')" in RUNNER_JS
+    assert ".click(" not in RUNNER_JS

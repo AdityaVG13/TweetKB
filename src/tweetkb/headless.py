@@ -14,7 +14,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from .chrome_session import BOOKMARKS_URL
+from .chrome_session import BOOKMARKS_TAB_GUARD_JS, BOOKMARKS_URL, bookmarks_tab_ready, is_collection_url
+from .collect_runner import RATE_LIMIT_MARKERS
 
 SESSION_NAMES = {
     "Local State",
@@ -243,7 +244,11 @@ def collect_headless(
     known_streak: int = 8,
 ) -> dict[str, Any]:
     clone_logged_in_profile(profile_root, clone_dir)
-    proc, port = launch_headless_chrome(clone_dir)
+    try:
+        proc, port = launch_headless_chrome(clone_dir)
+    except Exception:
+        shutil.rmtree(clone_dir, ignore_errors=True)
+        raise
     devtools: DevTools | None = None
     try:
         deadline = time.time() + 25
@@ -251,15 +256,14 @@ def collect_headless(
         while time.time() < deadline and page is None:
             pages = list_pages(port)
             page = next(
-                (
-                    item
-                    for item in pages
-                    if "/i/history" in item.get("url", "")
-                    or "/i/bookmarks" in item.get("url", "")
-                    or item.get("webSocketDebuggerUrl")
-                ),
+                (item for item in pages if is_collection_url(item.get("url", ""))),
                 None,
             )
+            if page is None:
+                page = next(
+                    (item for item in pages if item.get("webSocketDebuggerUrl")),
+                    None,
+                )
             if page is None:
                 time.sleep(0.3)
         if not page or not page.get("webSocketDebuggerUrl"):
@@ -268,12 +272,38 @@ def collect_headless(
         url = str(devtools.evaluate("location.href") or "")
         if "flow/login" in url:
             return {"login_required": True, "url": url, "items": [], "batches": 0}
-        if "/i/history" not in url and "/i/bookmarks" not in url:
+        if not is_collection_url(url):
             devtools.evaluate(f"location.href = {json.dumps(BOOKMARKS_URL)}")
             time.sleep(3)
             url = str(devtools.evaluate("location.href") or "")
             if "flow/login" in url:
                 return {"login_required": True, "url": url, "items": [], "batches": 0}
+            if not is_collection_url(url):
+                return {
+                    "needs_bookmarks_tab": True,
+                    "wrong_tab": True,
+                    "message": (
+                        f"Headless Chrome is on {url or 'an unknown page'}; "
+                        "open https://x.com/i/history and select Bookmarks."
+                    ),
+                    "items": [],
+                    "batches": 0,
+                }
+        try:
+            guard = json.loads(devtools.evaluate(BOOKMARKS_TAB_GUARD_JS) or "{}")
+        except (json.JSONDecodeError, TypeError):
+            guard = {}
+        if not bookmarks_tab_ready(guard):
+            return {
+                "needs_bookmarks_tab": True,
+                "wrong_tab": True,
+                "message": (
+                    f"X History is showing {guard.get('selected_label') or 'another tab'}; "
+                    "switch to Bookmarks and rerun collect."
+                ),
+                "items": [],
+                "batches": 0,
+            }
         known_json = json.dumps({status_id: True for status_id in sorted(known_status_ids)})
         devtools.evaluate(
             "window.__tweetkbSeen = {}; window.__tweetkbOrder = []; "
@@ -281,10 +311,37 @@ def collect_headless(
         )
         from .collect_stop import decide_scroll_stop, merge_batch
 
+        def rate_limited() -> bool:
+            text = str(devtools.evaluate("document.body ? document.body.innerText : ''") or "").lower()
+            return any(marker in text for marker in RATE_LIMIT_MARKERS)
+
+        def at_bottom() -> bool:
+            return bool(
+                devtools.evaluate(
+                    """(() => {
+  const scrollers = [document.scrollingElement, document.querySelector('[data-testid="primaryColumn"]')]
+    .filter((node) => node && node.scrollHeight > node.clientHeight + 8);
+  if (scrollers.some((node) => node.scrollTop + node.clientHeight >= node.scrollHeight - 12)) return true;
+  const height = Math.max(document.documentElement.scrollHeight || 0, (document.body && document.body.scrollHeight) || 0);
+  return (window.scrollY || window.pageYOffset || 0) + window.innerHeight >= height - 12;
+})()"""
+                )
+            )
+
+        if rate_limited():
+            return {
+                "items": [],
+                "batches": 0,
+                "scan_complete": False,
+                "rate_limited": True,
+                "message": "X showed a rate-limit wall; bookmark state was not reconciled.",
+            }
+
         max_batches = 5000 if all_bookmarks else 200
         target = None if all_bookmarks else int(limit or 100)
         stagnant = 0
         batches = 0
+        stop_reason = "max_batches"
         order: list[str] = []
         collected: dict[str, dict[str, Any]] = {}
         metrics: dict[str, Any] = {}
@@ -307,8 +364,12 @@ def collect_headless(
             metrics = devtools.evaluate(
                 "({scroll_y: Math.round(window.scrollY), page_height: document.documentElement.scrollHeight, visible_articles: document.querySelectorAll('article').length})"
             ) or {}
+            metrics["at_bottom"] = at_bottom()
             if added == 0:
                 stagnant += 1
+                if rate_limited():
+                    stop_reason = "rate_limited"
+                    break
             else:
                 stagnant = 0
             decision = decide_scroll_stop(
@@ -327,7 +388,34 @@ def collect_headless(
                 flush=True,
             )
             if decision.stop:
-                break
+                if decision.reason == "end_of_feed" and not at_bottom():
+                    stagnant = 0
+                else:
+                    # A final read after the bottom proof catches rows that
+                    # lazy-load after the previous extraction.
+                    time.sleep(wait_seconds)
+                    final_raw = devtools.evaluate(extractor_js)
+                    final_ok = True
+                    if isinstance(final_raw, str):
+                        try:
+                            final_items = json.loads(final_raw)
+                        except json.JSONDecodeError:
+                            final_items = []
+                            final_ok = False
+                    elif isinstance(final_raw, list):
+                        final_items = final_raw
+                    else:
+                        final_items = []
+                        final_ok = False
+                    order, collected, added = merge_batch(order, collected, final_items)
+                    if added:
+                        stagnant = 0
+                        continue
+                    if not final_ok:
+                        stop_reason = "page_error"
+                        break
+                    stop_reason = decision.reason
+                    break
             devtools.evaluate(
                 """(() => {
   const articles = document.querySelectorAll('article');
@@ -342,7 +430,13 @@ def collect_headless(
 
             time.sleep(sleep_seconds(wait_seconds, batches, all_bookmarks=all_bookmarks))
         items = [collected[status_id] for status_id in order]
-        return {"items": items, "batches": batches, **metrics}
+        return {
+            "items": items,
+            "batches": batches,
+            "stop_reason": stop_reason,
+            "scan_complete": stop_reason == "end_of_feed" and bool(metrics.get("at_bottom")),
+            **metrics,
+        }
     finally:
         if devtools:
             devtools.close()
@@ -351,3 +445,6 @@ def collect_headless(
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
+        # The clone contains cookies and login state; it is recreated from the
+        # source profile on every run, so do not leave a second copy behind.
+        shutil.rmtree(clone_dir, ignore_errors=True)

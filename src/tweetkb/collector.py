@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from .checkpoint import Checkpoint
+from .chrome_session import BOOKMARKS_TAB_GUARD_JS, bookmarks_tab_ready, is_collection_url
 from .db import Store
 from .util import extract_status_id
 
@@ -25,6 +26,13 @@ DEFAULT_BROWSER_PROFILE = Path(
 )
 DEFAULT_BROWSER_DEBUG_PORT = int(os.environ.get("TWEETKB_BROWSER_DEBUG_PORT", "9222"))
 BROWSER_HARNESS_PROFILE = Path.home() / ".browser-harness/chrome-profiles/default"
+
+
+def _js_truth(value: Any) -> bool:
+    """AppleScript JavaScript returns strings such as 'true'/'false'."""
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in {"true", "1", "yes"}
 
 
 @dataclass
@@ -41,6 +49,13 @@ class CollectResult:
     scroll_y: int = 0
     page_height: int = 0
     visible_articles: int = 0
+    at_bottom: bool = False
+    stop_reason: str = ""
+    scan_complete: bool = False
+    reconciled: bool = False
+    inactive: int = 0
+    wrong_tab: bool = False
+    rate_limited: bool = False
 
 
 class BrowserHarnessCollector:
@@ -52,13 +67,15 @@ class BrowserHarnessCollector:
         browser_app: str = DEFAULT_BROWSER_APP,
         browser_profile: Path = DEFAULT_BROWSER_PROFILE,
         debug_port: int = DEFAULT_BROWSER_DEBUG_PORT,
+        allow_chrome_restart: bool = False,
     ):
         self.store = store
-        self.checkpoint = checkpoint or Checkpoint()
+        self.checkpoint = checkpoint or Checkpoint(self.store.path.parent / "checkpoint.json")
         self.executable = executable
         self.browser_app = browser_app
         self.browser_profile = browser_profile
         self.debug_port = debug_port
+        self.allow_chrome_restart = allow_chrome_restart
 
     def ensure_available(self) -> None:
         if not shutil.which(self.executable):
@@ -104,7 +121,10 @@ class BrowserHarnessCollector:
         all_bookmarks: bool = False,
         stop_at_existing: bool = True,
         known_streak: int = 8,
+        reconcile: bool = False,
     ) -> CollectResult:
+        if reconcile and not (all_bookmarks and not stop_at_existing):
+            raise ValueError("reconcile requires all_bookmarks=True and stop_at_existing=False")
         if not apple_events and not headless:
             self.ensure_available()
         known_status_ids = self._known_status_ids() if stop_at_existing else set()
@@ -114,7 +134,7 @@ class BrowserHarnessCollector:
             payload = collect_headless(
                 self._extractor_js(),
                 profile_root=self.browser_profile,
-                clone_dir=Path("data/chrome-profile"),
+                clone_dir=self.store.path.parent / "chrome-profile",
                 limit=limit,
                 batch_size=batch_size,
                 wait_seconds=wait_seconds,
@@ -125,8 +145,18 @@ class BrowserHarnessCollector:
             )
             if payload.get("login_required"):
                 return CollectResult(saved=0, seen=0, batches=0, login_required=True)
+            if payload.get("needs_bookmarks_tab"):
+                self.store.log_event("collect_needs_bookmarks_tab", "Bookmarks tab required", payload)
+                return CollectResult(
+                    saved=0,
+                    seen=0,
+                    batches=0,
+                    needs_bookmarks_tab=True,
+                    wrong_tab=bool(payload.get("wrong_tab")),
+                    message=payload.get("message", ""),
+                )
             payload = self._apply_limit(payload, limit, all_bookmarks)
-            return self._save_payload(payload)
+            return self._save_payload(payload, reconcile=reconcile)
         if apple_events:
             payload = self._collect_with_apple_events(
                 limit=limit,
@@ -137,10 +167,7 @@ class BrowserHarnessCollector:
                 stop_at_existing=stop_at_existing,
                 known_streak=known_streak,
             )
-            if payload.get("login_required"):
-                return CollectResult(saved=0, seen=0, batches=0, login_required=True)
-            payload = self._apply_limit(payload, limit, all_bookmarks)
-            return self._save_payload(payload)
+            return self._finish_apple_events_payload(payload, limit, all_bookmarks, reconcile)
         if not normal_chrome:
             self.ensure_managed_local_ready()
         script = self._browser_script(
@@ -159,7 +186,7 @@ class BrowserHarnessCollector:
                     profile_root=self.browser_profile,
                     debug_port=self.debug_port,
                     browser_app=self.browser_app,
-                    auto_start_debug=True,
+                    auto_start_debug=self.allow_chrome_restart,
                 )
             except RuntimeError as exc:
                 if _apple_events_javascript_available(self.browser_app):
@@ -174,10 +201,16 @@ class BrowserHarnessCollector:
                         all_bookmarks=all_bookmarks,
                         known_status_ids=known_status_ids,
                         stop_at_existing=stop_at_existing,
+                        known_streak=known_streak,
                     )
-                    payload = self._apply_limit(payload, limit, all_bookmarks)
-                    return self._save_payload(payload)
-                raise
+                    return self._finish_apple_events_payload(payload, limit, all_bookmarks, reconcile)
+                if self.allow_chrome_restart:
+                    raise
+                raise RuntimeError(
+                    f"{exc}\nNormal Chrome was not restarted. Rerun with "
+                    "--allow-chrome-restart to let TweetKB close and reopen Chrome "
+                    "with remote debugging, or run `tweetkb chrome-debug`."
+                ) from exc
         proc = self._run_browser_harness_script(script, env)
         if proc.returncode != 0:
             raise RuntimeError(f"browser-harness failed: {proc.stderr.strip() or proc.stdout.strip()}")
@@ -193,14 +226,39 @@ class BrowserHarnessCollector:
                 batches=0,
                 needs_bookmarks_tab=True,
                 debug_targets_empty=bool(payload.get("debug_targets_empty")),
+                wrong_tab=bool(payload.get("wrong_tab")),
                 message=payload.get("message", ""),
             )
 
-        return self._save_payload(payload)
+        return self._save_payload(payload, reconcile=reconcile)
+
+    def _finish_apple_events_payload(
+        self,
+        payload: dict[str, Any],
+        limit: int | None,
+        all_bookmarks: bool,
+        reconcile: bool,
+    ) -> CollectResult:
+        if payload.get("login_required"):
+            return CollectResult(saved=0, seen=0, batches=0, login_required=True)
+        if payload.get("needs_bookmarks_tab"):
+            self.store.log_event("collect_needs_bookmarks_tab", "Bookmarks tab required", payload)
+            return CollectResult(
+                saved=0,
+                seen=0,
+                batches=0,
+                needs_bookmarks_tab=True,
+                wrong_tab=bool(payload.get("wrong_tab")),
+                message=payload.get("message", ""),
+            )
+        payload = self._apply_limit(payload, limit, all_bookmarks)
+        return self._save_payload(payload, reconcile=reconcile)
 
     def _known_status_ids(self) -> set[str]:
         try:
-            rows = self.store.conn.execute("SELECT status_id FROM bookmarks WHERE is_deleted = 0").fetchall()
+            rows = self.store.conn.execute(
+                "SELECT status_id FROM bookmarks WHERE is_deleted = 0 AND is_active = 1"
+            ).fetchall()
         except Exception:
             return set()
         return {str(row["status_id"]) for row in rows if row["status_id"]}
@@ -214,13 +272,17 @@ class BrowserHarnessCollector:
             payload["items"] = items[: int(limit)]
         return payload
 
-    def _save_payload(self, payload: dict[str, Any]) -> CollectResult:
+    def _save_payload(self, payload: dict[str, Any], reconcile: bool = False) -> CollectResult:
         saved = 0
         changed = 0
         unchanged = 0
         status_ids: list[str] = []
         captured_at_base = datetime.now(timezone.utc)
-        for index, item in enumerate(payload.get("items", [])):
+        raw_items = payload.get("items")
+        items = raw_items if isinstance(raw_items, list) else []
+        for index, item in enumerate(items):
+            if not isinstance(item, dict):
+                continue
             item.setdefault("captured_at", (captured_at_base - timedelta(microseconds=index)).isoformat())
             upserted = self.store.upsert_bookmark_with_status(item)
             bookmark_id = upserted[0] if upserted else None
@@ -234,6 +296,31 @@ class BrowserHarnessCollector:
                 else:
                     unchanged += 1
         self.checkpoint.add_seen(status_ids)
+        seen_at = captured_at_base.isoformat()
+        seen_count = self.store.mark_seen(status_ids, seen_at)
+        at_bottom = _js_truth(payload.get("at_bottom", False))
+        stop_reason = str(payload.get("stop_reason") or "")
+        scan_complete = (
+            _js_truth(payload.get("scan_complete"))
+            and at_bottom
+            and stop_reason == "end_of_feed"
+        )
+        inactive = 0
+        reconciled = False
+        if reconcile and scan_complete and status_ids:
+            inactive = self.store.reconcile_active(status_ids, seen_at)
+            reconciled = True
+        elif reconcile:
+            self.store.log_event(
+                "collect_reconcile_skipped",
+                "Full bookmark scan did not finish; active rows were not retired",
+                {
+                    "scan_complete": scan_complete,
+                    "at_bottom": at_bottom,
+                    "stop_reason": stop_reason,
+                    "seen": seen_count,
+                },
+            )
         self.store.log_event(
             "collect",
             f"Collected {saved} bookmarks",
@@ -245,6 +332,11 @@ class BrowserHarnessCollector:
                 "scroll_y": payload.get("scroll_y", 0),
                 "page_height": payload.get("page_height", 0),
                 "visible_articles": payload.get("visible_articles", 0),
+                "at_bottom": at_bottom,
+                "stop_reason": stop_reason,
+                "scan_complete": scan_complete,
+                "reconciled": reconciled,
+                "inactive": inactive,
             },
         )
         return CollectResult(
@@ -256,6 +348,12 @@ class BrowserHarnessCollector:
             scroll_y=int(payload.get("scroll_y", 0) or 0),
             page_height=int(payload.get("page_height", 0) or 0),
             visible_articles=int(payload.get("visible_articles", 0) or 0),
+            at_bottom=at_bottom,
+            stop_reason=stop_reason,
+            scan_complete=scan_complete,
+            reconciled=reconciled,
+            inactive=inactive,
+            rate_limited=_js_truth(payload.get("rate_limited")),
         )
 
     def _run_browser_harness_script(self, script: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
@@ -315,7 +413,7 @@ class BrowserHarnessCollector:
         stop_at_existing: bool = True,
         known_streak: int = 8,
     ) -> dict[str, Any]:
-        from .chrome_session import ChromeSessionError, ensure_bookmarks_tab, eval_js
+        from .chrome_session import BOOKMARKS_TAB_GUARD_JS, ChromeSessionError, ensure_bookmarks_tab, eval_js
 
         try:
             tab = ensure_bookmarks_tab(self.browser_app)
@@ -333,6 +431,29 @@ class BrowserHarnessCollector:
             raise RuntimeError(str(exc)) from exc
         if "flow/login" in page_url:
             return {"login_required": True, "url": page_url, "items": [], "batches": 0}
+        if not is_collection_url(page_url):
+            return {
+                "needs_bookmarks_tab": True,
+                "wrong_tab": True,
+                "message": f"Chrome is on {page_url or 'an unknown page'}; open https://x.com/i/history and select Bookmarks.",
+                "items": [],
+                "batches": 0,
+            }
+        try:
+            guard = json.loads(eval_js(self.browser_app, tab, BOOKMARKS_TAB_GUARD_JS) or "{}")
+        except (ChromeSessionError, json.JSONDecodeError, TypeError):
+            guard = {}
+        if not bookmarks_tab_ready(guard):
+            return {
+                "needs_bookmarks_tab": True,
+                "wrong_tab": True,
+                "message": (
+                    f"X History is showing {guard.get('selected_label') or 'another tab'}; "
+                    "switch to Bookmarks and rerun collect."
+                ),
+                "items": [],
+                "batches": 0,
+            }
         eval_js(self.browser_app, tab, reset_js)
         target = None if all_bookmarks else int(limit or 100)
         known = known_status_ids or set()
@@ -386,12 +507,16 @@ class BrowserHarnessCollector:
         empty_polls = 0
         added_last = 0
         batches = 0
+        stop_reason = "max_polls"
+        last_snap: dict[str, Any] = {}
         try:
             while batches < 400:
                 time.sleep(poll_seconds(added=added_last, empty_polls=empty_polls))
                 raw = eval_js(self.browser_app, tab, SNAPSHOT_JS)
                 snap = parse_snapshot(raw)
+                last_snap = snap
                 if snap["rate_limited"]:
+                    stop_reason = "rate_limited"
                     print(
                         "collect: X showed a rate-limit wall. Stopping. Local saves so far are kept. Wait and rerun collect.",
                         file=sys.stderr,
@@ -399,6 +524,7 @@ class BrowserHarnessCollector:
                     )
                     break
                 if not snap["ok"]:
+                    stop_reason = "page_error"
                     if order:
                         break
                     return None
@@ -429,13 +555,53 @@ class BrowserHarnessCollector:
                     flush=True,
                 )
                 if decision.stop:
-                    break
+                    if decision.reason == "end_of_feed" and not snap.get("at_bottom"):
+                        print(
+                            "collect: feed stopped growing but the page is not at the bottom; continuing.",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        empty_polls = 0
+                    else:
+                        stop_reason = decision.reason
+                        break
         finally:
             try:
                 eval_js(self.browser_app, tab, STOP_JS)
             except ChromeSessionError:
                 pass
-        return {"items": [collected[status_id] for status_id in order], "batches": batches}
+
+        # SNAPSHOT_JS advances a cursor 80 rows at a time. Stop the scroller,
+        # then drain anything the fast in-page runner collected after the last
+        # poll. Otherwise at-bottom proof could reconcile unseen rows inactive.
+        drained = False
+        try:
+            for _ in range(1000):
+                snap = parse_snapshot(eval_js(self.browser_app, tab, SNAPSHOT_JS))
+                if not snap.get("ok"):
+                    break
+                if not snap.get("items"):
+                    drained = True
+                    break
+                order, collected, added = merge_batch(order, collected, snap["items"])
+                if added:
+                    self._save_payload(
+                        {"items": [collected[status_id] for status_id in order[-added:]], "batches": batches}
+                    )
+        except ChromeSessionError:
+            drained = False
+        return {
+            "items": [collected[status_id] for status_id in order],
+            "batches": batches,
+            "stop_reason": stop_reason,
+            "scan_complete": (
+                stop_reason == "end_of_feed" and drained and bool(last_snap.get("at_bottom"))
+            ),
+            "at_bottom": bool(last_snap.get("at_bottom")),
+            "scroll_y": int(last_snap.get("scroll_y") or 0),
+            "page_height": int(last_snap.get("scroll_height") or 0),
+            "visible_articles": int(last_snap.get("visible_articles") or 0),
+        }
 
     def _collect_apple_events_ticked(
         self,
@@ -456,9 +622,11 @@ class BrowserHarnessCollector:
         max_batches = 5000 if all_bookmarks else 200
         stagnant = 0
         batches = 0
+        stop_reason = "max_batches"
         order: list[str] = []
         collected: dict[str, dict[str, Any]] = {}
         metrics: dict[str, Any] = {}
+        at_bottom_seen = False
         while batches < max_batches:
             raw = eval_js(self.browser_app, tab, extractor_js)
             try:
@@ -489,7 +657,53 @@ class BrowserHarnessCollector:
                 flush=True,
             )
             if decision.stop:
-                break
+                if decision.reason == "end_of_feed":
+                    at_bottom = _js_truth(
+                        eval_js(
+                            self.browser_app,
+                            tab,
+                            """(() => {
+  const scrollers = [document.scrollingElement, document.querySelector('[data-testid="primaryColumn"]')]
+    .filter((node) => node && node.scrollHeight > node.clientHeight + 8);
+  if (scrollers.some((node) => node.scrollTop + node.clientHeight >= node.scrollHeight - 12)) return true;
+  const height = Math.max(document.documentElement.scrollHeight || 0, (document.body && document.body.scrollHeight) || 0);
+  return (window.scrollY || window.pageYOffset || 0) + window.innerHeight >= height - 12;
+})()""",
+                        )
+                    )
+                    if not at_bottom:
+                        stagnant = 0
+                    else:
+                        # One last read after the bottom proof catches rows
+                        # that lazy-load after the previous poll. Only declare
+                        # the scan complete when that read adds nothing.
+                        time.sleep(sleep_seconds(wait_seconds, batches, all_bookmarks=all_bookmarks))
+                        raw = eval_js(self.browser_app, tab, extractor_js)
+                        final_ok = True
+                        try:
+                            final_items = json.loads(raw or "[]")
+                        except json.JSONDecodeError:
+                            final_items = []
+                            final_ok = False
+                        if not isinstance(final_items, list):
+                            final_items = []
+                            final_ok = False
+                        order, collected, added = merge_batch(order, collected, final_items)
+                        if added:
+                            stagnant = 0
+                            self._save_payload(
+                                {"items": [collected[status_id] for status_id in order[-added:]], "batches": batches}
+                            )
+                            continue
+                        if not final_ok:
+                            stop_reason = "page_error"
+                            break
+                        at_bottom_seen = True
+                        stop_reason = decision.reason
+                        break
+                else:
+                    stop_reason = decision.reason
+                    break
             eval_js(
                 self.browser_app,
                 tab,
@@ -503,7 +717,14 @@ class BrowserHarnessCollector:
 })()""",
             )
             time.sleep(sleep_seconds(wait_seconds, batches, all_bookmarks=all_bookmarks))
-        return {"items": [collected[status_id] for status_id in order], "batches": batches, **metrics}
+        return {
+            "items": [collected[status_id] for status_id in order],
+            "batches": batches,
+            "stop_reason": stop_reason,
+            "at_bottom": at_bottom_seen,
+            "scan_complete": stop_reason == "end_of_feed" and at_bottom_seen,
+            **metrics,
+        }
 
     def _parse_payload(self, stdout: str) -> dict[str, Any]:
         for line in reversed(stdout.splitlines()):
@@ -555,15 +776,21 @@ class BrowserHarnessCollector:
   window.__tweetkbSeen = window.__tweetkbSeen || {};
   window.__tweetkbOrder = window.__tweetkbOrder || [];
   articles.map((article) => {
+    if (!article.querySelector('[data-testid="removeBookmark"]')) return;
     const links = Array.from(article.querySelectorAll('a[href]')).map(a => abs(a.getAttribute('href'))).filter(Boolean);
-    const statusUrl = links.find(h => /\/status\/\d+/.test(h)) || '';
+    const time = article.querySelector('time');
+    const timeLink = time ? time.closest('a[href]') : null;
+    const statusUrl = timeLink ? abs(timeLink.getAttribute('href')) : (links.find(h => /\/status\/\d+/.test(h)) || '');
     const statusMatch = statusUrl.match(/\/status\/(\d+)/);
     const userName = article.querySelector('[data-testid="User-Name"]');
     const userText = textOf(userName);
     const handleMatch = userText.match(/@([A-Za-z0-9_]+)/);
     const tweetTextNodes = Array.from(article.querySelectorAll('[data-testid="tweetText"]'));
-    const tweetText = tweetTextNodes.map(textOf).filter(Boolean).join('\n\n');
-    const time = article.querySelector('time');
+    const tweetText = tweetTextNodes
+      .filter((node) => !node.closest('[role="link"]'))
+      .map(textOf)
+      .filter(Boolean)
+      .join('\n\n');
     const item = {
       status_url: statusUrl,
       status_id: statusMatch ? statusMatch[1] : '',
@@ -574,7 +801,7 @@ class BrowserHarnessCollector:
       created_at: time ? (time.getAttribute('datetime') || '') : '',
       links: Array.from(new Set(links)).filter(h => !h.includes('/analytics'))
     };
-    if (item.status_id && item.tweet_text) {
+    if (item.status_id) {
       if (!window.__tweetkbSeen[item.status_id]) window.__tweetkbOrder.push(item.status_id);
       window.__tweetkbSeen[item.status_id] = item;
     }
@@ -602,12 +829,21 @@ class BrowserHarnessCollector:
         return textwrap.dedent(
             f"""
             import json, time
+            from urllib.parse import urlparse
+            def is_bookmarks_url(url):
+                parsed = urlparse(url or "")
+                host = (parsed.hostname or "").lower()
+                return (
+                    host in ("x.com", "www.x.com", "twitter.com", "www.twitter.com")
+                    and parsed.path.rstrip("/") in ("/i/history", "/i/bookmarks")
+                )
+
             def attach_existing_bookmarks_tab():
                 targets = cdp("Target.getTargets").get("targetInfos", [])
                 pages = [t for t in targets if t.get("type") == "page"]
                 bookmarks = [
                     t for t in pages
-                    if any(path in t.get("url", "") for path in ("/i/history", "/i/bookmarks"))
+                    if is_bookmarks_url(t.get("url", ""))
                 ]
                 if bookmarks:
                     return cdp("Target.attachToTarget", targetId=bookmarks[0]["targetId"], flatten=True)["sessionId"]
@@ -644,6 +880,28 @@ class BrowserHarnessCollector:
             if "login" in info.get("url", "").lower() or "flow/login" in info.get("url", ""):
                 print("TWEETKB_JSON=" + json.dumps({{"login_required": True, "url": info.get("url")}}))
             else:
+                if not is_bookmarks_url(info.get("url", "")):
+                    print("TWEETKB_JSON=" + json.dumps({{
+                        "needs_bookmarks_tab": True,
+                        "wrong_tab": True,
+                        "message": "Browser is on " + (info.get("url") or "an unknown page") + "; open https://x.com/i/history and select Bookmarks.",
+                    }}))
+                    raise SystemExit(0)
+                guard_raw = eval_in_tab({BOOKMARKS_TAB_GUARD_JS!r})
+                try:
+                    guard = json.loads(guard_raw or "{{}}")
+                except (json.JSONDecodeError, TypeError):
+                    guard = {{}}
+                if not (
+                    (guard.get("bookmarks_tab") and guard.get("bookmarks_selected"))
+                    or (info.get("url") or "").rstrip("/").endswith("/i/bookmarks")
+                ):
+                    print("TWEETKB_JSON=" + json.dumps({{
+                        "needs_bookmarks_tab": True,
+                        "wrong_tab": True,
+                        "message": "X History is showing " + (guard.get("selected_label") or "another tab") + "; switch to Bookmarks and rerun collect.",
+                    }}))
+                    raise SystemExit(0)
                 eval_in_tab("window.__tweetkbSeen = {{}}; window.__tweetkbOrder = []; window.scrollTo(0, 0)")
                 seen = {{}}
                 batches = 0
@@ -651,11 +909,19 @@ class BrowserHarnessCollector:
                 existing_stagnant = 0
                 previous_new_count = 0
                 metrics = {{}}
+                stop_reason = "max_batches"
+                at_bottom = False
                 target_limit = {target_limit}
                 known_status_ids = set({known_ids_literal})
+                wall_text = str(eval_in_tab("document.body ? document.body.innerText : ''")).lower()
+                if any(marker in wall_text for marker in ("looks like it might be automated", "you are rate limited", "sorry, you are rate limited", "rate limit exceeded")):
+                    print("TWEETKB_JSON=" + json.dumps({{"items": [], "batches": 0, "scan_complete": False, "rate_limited": True}}))
+                    raise SystemExit(0)
                 while batches < {max_batches} and stagnant < {stagnant_limit}:
                     raw = eval_in_tab({extractor_js!r})
                     items = json.loads(raw or "[]")
+                    if not isinstance(items, list):
+                        items = []
                     before = len(seen)
                     for item in items:
                         if item.get("status_id"):
@@ -663,6 +929,10 @@ class BrowserHarnessCollector:
                     batches += 1
                     if len(seen) == before:
                         stagnant += 1
+                        wall_text = str(eval_in_tab("document.body ? document.body.innerText : ''")).lower()
+                        if any(marker in wall_text for marker in ("looks like it might be automated", "you are rate limited", "sorry, you are rate limited", "rate limit exceeded")):
+                            stop_reason = "rate_limited"
+                            break
                     else:
                         stagnant = 0
                     new_count = sum(1 for status_id in seen if status_id not in known_status_ids)
@@ -672,6 +942,8 @@ class BrowserHarnessCollector:
                         existing_stagnant = 0
                     metrics_raw = eval_in_tab("JSON.stringify({{scroll_y: Math.round(window.scrollY), page_height: document.documentElement.scrollHeight, visible_articles: document.querySelectorAll('article').length}})")
                     metrics = json.loads(metrics_raw or "{{}}")
+                    if not isinstance(metrics, dict):
+                        metrics = {{}}
                     print(
                         "tweetkb progress: seen={{}} new={{}} batches={{}} scroll_y={{}} page_height={{}} visible_articles={{}}".format(
                             len(seen),
@@ -684,16 +956,34 @@ class BrowserHarnessCollector:
                         flush=True,
                     )
                     if target_limit is not None and len(seen) >= target_limit:
+                        stop_reason = "limit"
                         break
                     if existing_stagnant >= 5:
+                        stop_reason = "known_streak"
                         break
                     previous_new_count = new_count
                     eval_in_tab("window.scrollBy(0, " + str({int(batch_size) * 220}) + ")")
                     time.sleep({float(wait_seconds)})
+                if stop_reason == "max_batches" and batches < {max_batches}:
+                    at_bottom_raw = eval_in_tab(
+                        "(() => {{ const scrollers = [document.scrollingElement, document.querySelector('[data-testid=\\\"primaryColumn\\\"]')] "
+                        ".filter((node) => node && node.scrollHeight > node.clientHeight + 8); "
+                        "if (scrollers.some((node) => node.scrollTop + node.clientHeight >= node.scrollHeight - 12)) return true; "
+                        "const height = Math.max(document.documentElement.scrollHeight || 0, (document.body && document.body.scrollHeight) || 0); "
+                        "return (window.scrollY || window.pageYOffset || 0) + window.innerHeight >= height - 12; }})()"
+                    )
+                    at_bottom = (
+                        at_bottom_raw
+                        if isinstance(at_bottom_raw, bool)
+                        else str(at_bottom_raw or "").strip().lower() == "true"
+                    )
+                    if at_bottom:
+                        stop_reason = "end_of_feed"
                 items = list(seen.values())
                 if target_limit is not None:
                     items = items[:target_limit]
-                print("TWEETKB_JSON=" + json.dumps({{"items": items, "batches": batches, "metrics": metrics}}))
+                metrics["at_bottom"] = bool(at_bottom)
+                print("TWEETKB_JSON=" + json.dumps({{"items": items, "batches": batches, "stop_reason": stop_reason, "scan_complete": stop_reason == "end_of_feed", "at_bottom": bool(at_bottom), "metrics": metrics}}))
             """
         )
 

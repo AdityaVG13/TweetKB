@@ -57,3 +57,17 @@ def test_merge_batch_accumulates_ids_that_leave_the_virtualized_dom():
     assert acc_order == ["1", "2", "3"]
     assert added == 1
     assert set(acc_items) == {"1", "2", "3"}
+
+
+def test_merge_batch_keeps_image_only_bookmarks_without_tweet_text():
+    from tweetkb.collect_stop import merge_batch
+
+    order, items, added = merge_batch(
+        [],
+        {},
+        [{"status_id": "photo-only", "tweet_text": "", "raw_text": "Alice @alice"}],
+    )
+
+    assert added == 1
+    assert order == ["photo-only"]
+    assert items["photo-only"]["tweet_text"] == ""

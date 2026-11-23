@@ -5,8 +5,16 @@ from typing import Any
 from .search import NOISE_LINK_HOSTS
 
 
-def build_digest(store, *, saved_after: str | None = None, limit: int = 20) -> dict[str, Any]:
+def build_digest(
+    store,
+    *,
+    saved_after: str | None = None,
+    limit: int = 20,
+    active_only: bool = True,
+) -> dict[str, Any]:
     where = ["b.is_deleted = 0"]
+    if active_only:
+        where.append("b.is_active = 1")
     params: list[object] = []
     if saved_after:
         where.append("b.captured_at >= ?")
@@ -14,6 +22,14 @@ def build_digest(store, *, saved_after: str | None = None, limit: int = 20) -> d
     clause = " AND ".join(where)
     total = int(
         store.conn.execute(f"SELECT count(*) AS n FROM bookmarks b WHERE {clause}", params).fetchone()["n"]
+    )
+    inactive = int(
+        store.conn.execute(
+            "SELECT count(*) AS n FROM bookmarks b "
+            "WHERE b.is_deleted = 0 AND b.is_active = 0"
+            + (" AND b.captured_at >= ?" if saved_after else ""),
+            [saved_after] if saved_after else [],
+        ).fetchone()["n"]
     )
     categories = [
         {"slug": row["category_slug"], "count": int(row["n"])}
@@ -53,6 +69,7 @@ def build_digest(store, *, saved_after: str | None = None, limit: int = 20) -> d
             JOIN links l ON l.id = bl.link_id
             JOIN bookmarks b ON b.id = bl.bookmark_id
             WHERE {clause}
+              AND IFNULL(trim(l.domain), '') != ''
               AND lower(IFNULL(l.domain, '')) NOT IN ({",".join("?" * len(noise))})
             GROUP BY l.domain
             ORDER BY n DESC
@@ -96,6 +113,7 @@ def build_digest(store, *, saved_after: str | None = None, limit: int = 20) -> d
                 SELECT 1 FROM bookmark_links bl
                 JOIN links l ON l.id = bl.link_id
                 WHERE bl.bookmark_id = b.id
+                  AND IFNULL(trim(l.domain), '') != ''
                   AND lower(IFNULL(l.domain, '')) NOT IN ({",".join("?" * len(noise))})
               )
             """,
@@ -104,6 +122,7 @@ def build_digest(store, *, saved_after: str | None = None, limit: int = 20) -> d
     )
     return {
         "total": total,
+        "inactive": inactive,
         "needs_review": needs_review,
         "unclassified": unclassified,
         "thin": thin,
@@ -111,12 +130,16 @@ def build_digest(store, *, saved_after: str | None = None, limit: int = 20) -> d
         "categories": categories,
         "domains": domains,
         "authors": authors,
-        "top_tags": _top_tags(store, saved_after=saved_after, limit=limit),
+        "top_tags": _top_tags(store, saved_after=saved_after, limit=limit, active_only=active_only),
     }
 
 
-def _top_tags(store, *, saved_after: str | None, limit: int) -> list[dict[str, Any]]:
+def _top_tags(
+    store, *, saved_after: str | None, limit: int, active_only: bool = True
+) -> list[dict[str, Any]]:
     where = ["b.is_deleted = 0"]
+    if active_only:
+        where.append("b.is_active = 1")
     params: list[object] = []
     if saved_after:
         where.append("b.captured_at >= ?")
@@ -140,6 +163,7 @@ def _top_tags(store, *, saved_after: str | None, limit: int) -> list[dict[str, A
 def format_digest(payload: dict[str, Any]) -> str:
     lines = [
         f"total {payload['total']}",
+        f"inactive {payload.get('inactive', 0)}",
         f"needs_review {payload['needs_review']}",
         f"unclassified {payload['unclassified']}",
         f"thin {payload.get('thin', 0)}",

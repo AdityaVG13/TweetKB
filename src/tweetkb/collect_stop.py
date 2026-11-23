@@ -68,7 +68,7 @@ def merge_batch(
     added = 0
     for item in batch:
         status_id = str(item.get("status_id") or "")
-        if not status_id or not (item.get("tweet_text") or "").strip():
+        if not status_id:
             continue
         if status_id not in items:
             order.append(status_id)

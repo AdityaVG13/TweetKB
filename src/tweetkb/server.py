@@ -1,13 +1,106 @@
 from __future__ import annotations
 
 import html
+import ipaddress
 import json
+import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from .categories import CATEGORY_LABELS
 from .db import Store
+
+MAX_BODY_BYTES = 1_048_576
+LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+class _BodyTooLarge(ValueError):
+    pass
+
+
+def _hostname(value: str) -> str:
+    return (value or "").strip().rstrip(".").lower()
+
+
+def _hostnetloc(value: str) -> tuple[str, int | None]:
+    parsed = urlparse(f"//{value}")
+    try:
+        port = parsed.port
+    except ValueError:
+        return "", None
+    return _hostname(parsed.hostname or ""), port
+
+
+def _machine_hostnames() -> frozenset[str]:
+    host = socket.gethostname()
+    names = {_hostname(host), _hostname(host.split(".")[0])}
+    return frozenset(name for name in names if name)
+
+
+LOCAL_HOSTNAMES = _machine_hostnames()
+
+
+def host_header_allowed(host: str, server_host: str, server_port: int) -> bool:
+    """Reject DNS names that do not belong to this server.
+
+    Loopback names, this machine's hostname, IP literals, and the exact bound
+    host are accepted. This blocks DNS-rebinding pages (``evil.example``
+    resolving to 127.0.0.1) while still allowing LAN access by address or by
+    the machine's own name when the server is bound beyond loopback.
+    """
+    name, port = _hostnetloc(host)
+    if not name:
+        return False
+    if port is not None and int(port) != int(server_port):
+        return False
+    if name in LOOPBACK_HOSTS or name in LOCAL_HOSTNAMES or name == _hostname(server_host):
+        return True
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return True
+
+
+def origin_allowed(origin: str | None, host: str, server_port: int) -> bool:
+    """Allow same-origin browser writes and non-browser clients without Origin."""
+    if origin is None:
+        return True
+    if origin == "null":
+        return False
+    parsed = urlparse(origin)
+    if parsed.scheme not in {"http", "https"}:
+        return False
+    origin_host, origin_port = _hostnetloc(parsed.netloc)
+    request_host, request_port = _hostnetloc(host)
+    if not origin_host or origin_host != request_host:
+        return False
+    if origin_port is None:
+        origin_port = 443 if parsed.scheme == "https" else 80
+    return int(origin_port) == int(request_port or server_port)
+
+
+def _bookmark_payload(store: Store, row) -> dict:
+    """Return one API row without assuming legacy JSON columns exist."""
+    payload = dict(row)
+    bookmark_id = int(payload["id"])
+    classifications = store.get_bookmark_classifications(bookmark_id)
+    primary = next(
+        (item for item in classifications if item["is_primary"]),
+        classifications[0] if classifications else None,
+    )
+    payload["category"] = primary["category_slug"] if primary else ""
+    payload["confidence"] = float(primary["confidence"] or 0.0) if primary else 0.0
+    payload["links"] = [
+        {"url": link["url"], "domain": link["domain"] or ""}
+        for link in store.get_bookmark_links(bookmark_id)
+    ]
+    payload["entities"] = [
+        entity["name"] for entity in store.get_bookmark_entities(bookmark_id)
+    ]
+    payload["use_cases"] = []
+    return payload
 
 
 class ReviewServer:
@@ -18,39 +111,141 @@ class ReviewServer:
         db_path = self.db_path
 
         class Handler(BaseHTTPRequestHandler):
+            def _request_host(self) -> str:
+                return self.headers.get("Host", "")
+
+            def _host_ok(self) -> bool:
+                return host_header_allowed(
+                    self._request_host(),
+                    str(getattr(self.server, "server_name", "")),
+                    int(getattr(self.server, "server_port", 0)),
+                )
+
+            def _reject_host(self) -> bool:
+                if self._host_ok():
+                    return False
+                self._json({"error": "invalid host"}, status=403)
+                return True
+
             def do_GET(self):
+                if self._reject_host():
+                    return
                 parsed = urlparse(self.path)
                 if parsed.path == "/api/bookmarks":
                     self._json(self._bookmarks(parsed.query))
                     return
+                if parsed.path.startswith("/api/"):
+                    self._json({"error": "not found"}, status=404)
+                    return
                 self._html(index_html())
 
             def do_POST(self):
-                parsed = urlparse(self.path)
-                if parsed.path.startswith("/api/bookmarks/"):
-                    bookmark_id = int(parsed.path.split("/")[3])
-                    length = int(self.headers.get("content-length", "0"))
-                    data = json.loads(self.rfile.read(length) or b"{}")
-                    store = Store(db_path)
-                    row = store.get_bookmark(bookmark_id)
-                    if not row:
-                        store.close()
-                        self._json({"error": "not found"}, status=404)
-                        return
-                    store.conn.execute(
-                        "UPDATE bookmarks SET needs_review=?, review_note=?, category=?, updated_at=datetime('now') WHERE id=?",
-                        (
-                            1 if data.get("needs_review") else 0,
-                            data.get("review_note", row["review_note"]),
-                            data.get("category", row["category"]),
-                            bookmark_id,
-                        ),
-                    )
-                    store.conn.commit()
-                    store.close()
-                    self._json({"ok": True})
+                if self._reject_host():
                     return
-                self._json({"error": "not found"}, status=404)
+                host = self._request_host()
+                if not origin_allowed(
+                    self.headers.get("Origin"),
+                    host,
+                    int(getattr(self.server, "server_port", 0)),
+                ):
+                    self._json({"error": "cross-origin request refused"}, status=403)
+                    return
+                ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if ctype != "application/json":
+                    self._json({"error": "content-type must be application/json"}, status=415)
+                    return
+                parsed = urlparse(self.path)
+                parts = parsed.path.split("/")
+                if (
+                    len(parts) == 4
+                    and parts[1] == "api"
+                    and parts[2] == "bookmarks"
+                    and parts[3].isdigit()
+                ):
+                    bookmark_id = int(parts[3])
+                else:
+                    self._json({"error": "not found"}, status=404)
+                    return
+                try:
+                    data = self._read_json()
+                except _BodyTooLarge:
+                    self._json({"error": "request body too large"}, status=413)
+                    return
+                except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+                    self._json({"error": "invalid JSON body"}, status=400)
+                    return
+                store = Store(db_path)
+                row = store.get_bookmark(bookmark_id)
+                if not row:
+                    store.close()
+                    self._json({"error": "not found"}, status=404)
+                    return
+                category = data.get("category")
+                if category is not None and not isinstance(category, str):
+                    store.close()
+                    self._json({"error": "category must be a string"}, status=400)
+                    return
+                if category and not store.get_category(category):
+                    store.close()
+                    self._json({"error": "unknown category"}, status=400)
+                    return
+                needs_review = data.get("needs_review", bool(row["needs_review"]))
+                if not isinstance(needs_review, bool):
+                    store.close()
+                    self._json({"error": "needs_review must be a boolean"}, status=400)
+                    return
+                review_note = data.get("review_note", row["review_note"] or "")
+                if not isinstance(review_note, str):
+                    store.close()
+                    self._json({"error": "review_note must be a string"}, status=400)
+                    return
+                if category:
+                    current = [
+                        {
+                            "slug": item["category_slug"],
+                            "confidence": float(item["confidence"] or 0.0),
+                            "method": item["method"],
+                            "rationale": item["rationale"] or "",
+                        }
+                        for item in store.get_bookmark_classifications(bookmark_id)
+                    ]
+                    target = next(
+                        (item for item in current if item["slug"] == category),
+                        None,
+                    )
+                    if target is None:
+                        target = {"slug": category, "confidence": 1.0}
+                        current.append(target)
+                    store.set_classifications(
+                        bookmark_id,
+                        current,
+                        primary=category,
+                        confidence=target["confidence"],
+                    )
+                store.conn.execute(
+                    "UPDATE bookmarks SET needs_review=?, review_note=?, "
+                    "updated_at=datetime('now') WHERE id=?",
+                    (1 if needs_review else 0, review_note, bookmark_id),
+                )
+                store.conn.commit()
+                store.close()
+                self._json({"ok": True})
+                return
+
+            def _read_json(self) -> dict:
+                raw_length = self.headers.get("content-length", "0")
+                length = int(raw_length)
+                if length < 0:
+                    raise ValueError("negative content length")
+                if length > MAX_BODY_BYTES:
+                    raise _BodyTooLarge("request body too large")
+                raw = self.rfile.read(length) if length else b""
+                if not raw:
+                    return {}
+                data = json.loads(raw)
+                if not isinstance(data, dict):
+                    raise ValueError("JSON body must be an object")
+                return data
 
             def _bookmarks(self, query: str):
                 args = parse_qs(query)
@@ -59,13 +254,12 @@ class ReviewServer:
                 review_arg = args.get("review", [""])[0]
                 review = True if review_arg == "1" else False if review_arg == "0" else None
                 store = Store(db_path)
-                rows = [dict(row) for row in store.list_bookmarks(category=category, needs_review=review, q=q)]
+                rows = [
+                    _bookmark_payload(store, row)
+                    for row in store.list_bookmarks(category=category, needs_review=review, q=q)
+                ]
                 stats = store.stats()
                 store.close()
-                for row in rows:
-                    row["links"] = json.loads(row.pop("links_json") or "[]")
-                    row["use_cases"] = json.loads(row.pop("use_cases_json") or "[]")
-                    row["entities"] = json.loads(row.pop("entities_json") or "[]")
                 return {"bookmarks": rows, "stats": stats, "categories": CATEGORY_LABELS}
 
             def _json(self, payload, status: int = 200):
@@ -91,6 +285,11 @@ class ReviewServer:
 
     def serve(self, host: str = "127.0.0.1", port: int = 8765) -> None:
         httpd = ThreadingHTTPServer((host, port), self.handler())
+        if _hostnetloc(host)[0] not in LOOPBACK_HOSTS:
+            print(
+                "warning: the review UI has no authentication; anyone who can reach "
+                f"{host}:{port} can read and edit your bookmarks."
+            )
         print(f"tweetkb review UI: http://{host}:{port}")
         httpd.serve_forever()
 
@@ -148,19 +347,23 @@ async function load() {{
   const res = await fetch('/api/bookmarks?' + p.toString());
   const data = await res.json();
   rows = data.bookmarks;
-  stats.textContent = `${{data.stats.total}} total, ${{data.stats.needs_review}} need review`;
+  stats.textContent = `${{data.stats.active ?? data.stats.total}} active, ${{data.stats.needs_review}} need review`;
   list.innerHTML = rows.map(r => `<div class="item" onclick="show(${{r.id}})" id="row-${{r.id}}"><strong>${{escapeHtml(r.summary || r.tweet_text.slice(0,90))}}</strong><div class="meta">@${{escapeHtml(r.author_handle || '')}} · ${{escapeHtml(r.category)}} · ${{Math.round(r.confidence*100)}}%</div></div>`).join('');
 }}
 function show(id) {{
   selected = rows.find(r => r.id === id);
+  if (!selected) {{
+    detail.innerHTML = '<div class="panel">This bookmark is no longer in the current filter.</div>';
+    return;
+  }}
   document.querySelectorAll('.item').forEach(e => e.classList.remove('active'));
   const el = document.getElementById('row-' + id); if (el) el.classList.add('active');
   detail.innerHTML = `<div class="panel">
     <h2>${{escapeHtml(selected.summary || selected.status_id)}}</h2>
     <div class="row"><span class="pill">${{escapeHtml(selected.category)}}</span><span class="pill">${{selected.needs_review ? 'needs review' : 'reviewed'}}</span><span class="pill">${{Math.round(selected.confidence*100)}}%</span></div>
-    <p><a href="${{selected.status_url}}" target="_blank">Open source tweet</a></p>
+    <p><a href="${{escapeHtml(selected.status_url)}}" target="_blank" rel="noopener noreferrer">Open source tweet</a></p>
     <h3>Why It Matters</h3><p>${{escapeHtml(selected.why_it_matters)}}</p>
-    <h3>Tweet Text</h3><pre>${{escapeHtml(selected.tweet_text || selected.raw_text)}}</pre>
+    <h3>Tweet Text</h3><pre>${{escapeHtml(selected.tweet_text || '')}}</pre>
     <h3>Use Cases</h3><ul>${{selected.use_cases.map(x => `<li>${{escapeHtml(x)}}</li>`).join('')}}</ul>
     <h3>Entities</h3><div class="row">${{selected.entities.map(x => `<span class="pill">${{escapeHtml(x)}}</span>`).join('')}}</div>
     <h3>Review Note</h3><textarea id="note">${{escapeHtml(selected.review_note || '')}}</textarea>

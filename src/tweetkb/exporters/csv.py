@@ -11,13 +11,14 @@ def export_csv(
     exclude_categories: set[str] | None = None,
     exclude_review: bool = False,
     min_confidence: float = 0.0,
+    include_inactive: bool = False,
 ) -> tuple[int, int]:
     """Export bookmarks as a flat CSV file."""
     out_path = Path(out_path)
     include_categories = {c.strip() for c in (include_categories or set()) if c.strip()}
     exclude_categories = {c.strip() for c in (exclude_categories or set()) if c.strip()}
 
-    bookmarks = store.list_bookmarks()
+    bookmarks = store.list_bookmarks(include_inactive=include_inactive)
     exported = 0
     skipped = 0
 
@@ -36,6 +37,9 @@ def export_csv(
             bookmark_id = int(row["id"])
 
             if row["is_deleted"]:
+                skipped += 1
+                continue
+            if not row["is_exportable"]:
                 skipped += 1
                 continue
 

@@ -8,6 +8,16 @@ from .util import slugify
 
 PROJECT_CATEGORY_THRESHOLD = 0.45
 MIN_EVIDENCE = 3
+LINK_DOMAIN_NOISE = {
+    "x.com",
+    "www.x.com",
+    "twitter.com",
+    "www.twitter.com",
+    "t.co",
+    "pic.twitter.com",
+    "mobile.twitter.com",
+    "help.x.com",
+}
 
 
 def generate_projects(store, min_evidence: int = MIN_EVIDENCE) -> dict[str, Any]:
@@ -49,15 +59,20 @@ def generate_projects(store, min_evidence: int = MIN_EVIDENCE) -> dict[str, Any]
             # Links
             links = store.get_bookmark_links(member["id"])
             for link in links:
-                if link["domain"]:
-                    link_domains[link["domain"]] += 1
+                domain = (link["domain"] or "").lower()
+                if domain and domain not in LINK_DOMAIN_NOISE:
+                    link_domains[domain] += 1
 
             # Text sample
-            text = member["tweet_text"] or member["raw_text"] or ""
+            # Analysis uses the captured semantic body only; raw_text is
+            # retained as evidence and must not seed project problem text.
+            text = member["tweet_text"] or ""
             if text:
                 top_texts.append(text[:200])
 
         # Check if cluster has high-signal category
+        if not category_counts:
+            continue
         top_cat, top_cat_count = category_counts.most_common(1)[0]
         if top_cat not in high_signal_categories:
             continue
@@ -78,9 +93,12 @@ def generate_projects(store, min_evidence: int = MIN_EVIDENCE) -> dict[str, Any]
 
         confidence = min(0.9, 0.3 + (top_cat_count / len(members)) * 0.4)
 
-        # Check if project already exists
+        # Project identity is the source cluster, not the generated title.
+        # Entity ordering can change as evidence changes, and keying on the
+        # derived slug would create a second project for the same cluster.
         existing = store.conn.execute(
-            "SELECT id FROM project_ideas WHERE slug = ?", (project_slug,)
+            "SELECT id FROM project_ideas WHERE source_cluster_id = ? ORDER BY id LIMIT 1",
+            (cluster_id,),
         ).fetchone()
 
         project_id: int
@@ -96,6 +114,7 @@ def generate_projects(store, min_evidence: int = MIN_EVIDENCE) -> dict[str, Any]
                  impl_notes, confidence, now, project_id),
             )
         else:
+            project_slug = _unique_project_slug(store, project_slug, cluster_id)
             store.conn.execute(
                 """INSERT INTO project_ideas
                    (slug, title, one_liner, problem, audience, why_now,
@@ -127,8 +146,40 @@ def generate_projects(store, min_evidence: int = MIN_EVIDENCE) -> dict[str, Any]
 
         projects_created += 1
 
+    # Project evidence is derived from cluster membership. Remove evidence
+    # rows that no longer match a cluster membership, while leaving manually
+    # sourced projects (source_cluster_id is NULL) untouched.
+    store.conn.execute(
+        """
+        DELETE FROM project_sources
+        WHERE project_sources.role = 'evidence'
+        AND EXISTS (
+          SELECT 1 FROM project_ideas p
+          WHERE p.id = project_sources.project_id AND p.source_cluster_id IS NOT NULL
+        )
+        AND NOT EXISTS (
+          SELECT 1
+          FROM project_ideas p
+          JOIN cluster_members cm ON cm.cluster_id = p.source_cluster_id
+          WHERE p.id = project_sources.project_id
+            AND cm.bookmark_id = project_sources.bookmark_id
+        )
+        """
+    )
     store.conn.commit()
     return {"projects_created": projects_created, "evidence_added": evidence_added}
+
+
+def _unique_project_slug(store, base: str, cluster_id: int) -> str:
+    candidate = base or "project"
+    if not store.conn.execute("SELECT 1 FROM project_ideas WHERE slug = ?", (candidate,)).fetchone():
+        return candidate
+    candidate = f"{base or 'project'}-{cluster_id}"
+    suffix = 2
+    while store.conn.execute("SELECT 1 FROM project_ideas WHERE slug = ?", (candidate,)).fetchone():
+        candidate = f"{base or 'project'}-{cluster_id}-{suffix}"
+        suffix += 1
+    return candidate
 
 
 def _generate_title(category: str, entities: list[str], fallback: str) -> str:

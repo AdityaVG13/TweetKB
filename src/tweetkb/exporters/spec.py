@@ -17,6 +17,7 @@ def export_spec(
     min_confidence: float = 0.0,
     include_projects: bool = True,
     include_clusters: bool = False,
+    include_inactive: bool = False,
 ) -> tuple[int, int]:
     """Export bookmarks as a static interactive HTML analysis spec."""
     out_dir = ensure_dir(Path(out_dir))
@@ -29,9 +30,12 @@ def export_spec(
     category_counts: dict[str, int] = {}
     entity_counts: dict[str, int] = {}
 
-    for row in store.list_bookmarks():
+    for row in store.list_bookmarks(include_inactive=include_inactive):
         bookmark_id = int(row["id"])
         if row["is_deleted"]:
+            skipped += 1
+            continue
+        if not row["is_exportable"]:
             skipped += 1
             continue
 
@@ -453,7 +457,7 @@ def _render_html(payload: dict[str, Any]) -> str:
         ['Why it matters', bookmark.why_it_matters],
         ['Primary category', `${{bookmark.primary_category}} (${{percent(bookmark.primary_confidence)}})`],
       ]));
-      body.append(textSection('Tweet Text', bookmark.tweet_text || bookmark.raw_text));
+      body.append(textSection('Tweet Text', bookmark.tweet_text));
       body.append(linkSection('Followed / Mentioned Links', bookmark.links || []));
       body.append(enrichmentSection(bookmark.enrichments || []));
       body.append(mediaSection(bookmark.media || []));

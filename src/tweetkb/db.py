@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -10,7 +11,13 @@ from typing import Any, Iterable
 
 from .migrations import migrate
 from .normalize import normalize_collected_item
-from .util import ensure_dir, extract_status_id, normalize_status_url, stable_hash
+from .util import (
+    ensure_dir,
+    extract_status_id,
+    normalize_link_url,
+    normalize_status_url,
+    stable_hash,
+)
 
 DEFAULT_DB = Path("data/bookmarks.sqlite3")
 
@@ -18,6 +25,11 @@ DEFAULT_DB = Path("data/bookmarks.sqlite3")
 def _chunks(values: list[int], size: int):
     for index in range(0, len(values), size):
         yield values[index : index + size]
+
+
+def _fts_match_query(value: str) -> str:
+    terms = re.findall(r"[A-Za-z0-9_]+", value or "")
+    return " ".join(f'"{term}"' for term in terms)
 
 
 @dataclass(frozen=True)
@@ -84,9 +96,9 @@ class Store:
     def upsert_bookmark_with_status(self, item: BookmarkInput | dict[str, Any]) -> tuple[int, bool] | None:
         data = item if isinstance(item, dict) else item.__dict__
         normalized = normalize_collected_item(data)
+        collection_source = data.get("collection_source") or "browser"
         if normalized:
             captured_at = data.get("captured_at") or ""
-            collection_source = data.get("collection_source") or "browser"
             data = dict(normalized)
             if captured_at:
                 data["captured_at"] = captured_at
@@ -100,13 +112,28 @@ class Store:
         tweet_text = (data.get("tweet_text") or data.get("text") or "").strip()
         raw_text = (data.get("raw_text") or tweet_text).strip()
         links = tuple(dict.fromkeys(data.get("links") or ()))
-        content_hash = stable_hash("\n".join([status_id, tweet_text, raw_text, json.dumps(links, sort_keys=True)]))
+        # Hash the inputs that analysis actually consumes. raw_text carries
+        # volatile X chrome and link order can change between captures; neither
+        # should rewrite a row or invalidate changed-only analysis.
+        semantic_links = sorted({normalize_link_url(url) for url in links if url})
+        content_hash = stable_hash(
+            "\n".join([status_id, tweet_text, json.dumps(semantic_links, ensure_ascii=True)])
+        )
         now = datetime.now(timezone.utc).isoformat()
         captured_at = data.get("captured_at") or now
 
         row = self.conn.execute("SELECT id, content_hash FROM bookmarks WHERE status_id = ?", (status_id,)).fetchone()
         if row and row["content_hash"] == content_hash:
-            self._store_bookmark_links(int(row["id"]), links)
+            self.conn.execute(
+                "UPDATE bookmarks SET raw_text = CASE WHEN ? != '' THEN ? ELSE raw_text END, "
+                "last_seen_at = ?, is_active = 1 WHERE status_id = ?",
+                (raw_text, raw_text, now, status_id),
+            )
+            # Replace associations so links removed from an edited post do not
+            # linger and keep matching/outbound filters. Keep the latest raw
+            # capture without treating volatile chrome as a content change.
+            self.replace_bookmark_links(int(row["id"]), links)
+            self._commit()
             return int(row["id"]), False
 
         # Upsert author
@@ -128,9 +155,10 @@ class Store:
             """
             INSERT INTO bookmarks (
               status_id, status_url, author_id, author_name, author_handle, tweet_text, raw_text,
-              created_at, content_hash, captured_at, updated_at, collection_source
+              created_at, content_hash, captured_at, updated_at, collection_source,
+              is_active, last_seen_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(status_id) DO UPDATE SET
               status_url=excluded.status_url,
               author_id=excluded.author_id,
@@ -140,7 +168,10 @@ class Store:
               raw_text=excluded.raw_text,
               created_at=excluded.created_at,
               content_hash=excluded.content_hash,
-              updated_at=datetime('now')
+              updated_at=datetime('now'),
+              collection_source=excluded.collection_source,
+              is_active=1,
+              last_seen_at=excluded.last_seen_at
             """,
             (
                 status_id,
@@ -154,7 +185,9 @@ class Store:
                 content_hash,
                 captured_at,
                 now,
-                "browser",
+                collection_source,
+                1,
+                now,
             ),
         )
         self._commit()
@@ -162,7 +195,7 @@ class Store:
         if not saved:
             return None
         bookmark_id = int(saved["id"])
-        self._store_bookmark_links(bookmark_id, links)
+        self.replace_bookmark_links(bookmark_id, links)
         return bookmark_id, True
 
     def _store_bookmark_links(self, bookmark_id: int, links: tuple[str, ...]) -> None:
@@ -171,9 +204,73 @@ class Store:
             if link_id:
                 self.add_bookmark_link(bookmark_id, link_id)
 
+    def mark_seen(self, status_ids: list[str] | set[str] | tuple[str, ...], seen_at: str | None = None) -> int:
+        """Record that rows were observed in a collection pass without retiring anything."""
+        ids = list(dict.fromkeys(str(status_id) for status_id in status_ids if status_id))
+        if not ids:
+            return 0
+        timestamp = seen_at or datetime.now(timezone.utc).isoformat()
+        for start in range(0, len(ids), 500):
+            chunk = ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            self.conn.execute(
+                f"UPDATE bookmarks SET last_seen_at = ?, is_active = 1 "
+                f"WHERE status_id IN ({placeholders})",
+                (timestamp, *chunk),
+            )
+        self._commit()
+        return len(ids)
+
+    def reconcile_active(
+        self,
+        status_ids: list[str] | set[str] | tuple[str, ...],
+        seen_at: str | None = None,
+    ) -> int:
+        """Mark live rows absent from a completed full scan as inactive.
+
+        Returns the number of live rows currently inactive. The caller must only
+        invoke this after a scan that reached the end of the bookmark feed.
+        """
+        ids = list(dict.fromkeys(str(status_id) for status_id in status_ids if status_id))
+        if not ids:
+            return self.conn.execute(
+                "SELECT COUNT(*) AS n FROM bookmarks WHERE is_deleted = 0 AND is_active = 0"
+            ).fetchone()["n"]
+        timestamp = seen_at or datetime.now(timezone.utc).isoformat()
+        self.conn.execute(
+            "CREATE TEMP TABLE IF NOT EXISTS tweetkb_seen_ids (status_id TEXT PRIMARY KEY)"
+        )
+        self.conn.execute("DELETE FROM tweetkb_seen_ids")
+        self.conn.executemany(
+            "INSERT OR IGNORE INTO tweetkb_seen_ids(status_id) VALUES (?)",
+            [(status_id,) for status_id in ids],
+        )
+        self.conn.execute(
+            """
+            UPDATE bookmarks
+            SET is_active = CASE
+                    WHEN status_id IN (SELECT status_id FROM tweetkb_seen_ids) THEN 1
+                    ELSE 0
+                END,
+                last_seen_at = CASE
+                    WHEN status_id IN (SELECT status_id FROM tweetkb_seen_ids) THEN ?
+                    ELSE last_seen_at
+                END
+            WHERE is_deleted = 0
+            """,
+            (timestamp,),
+        )
+        self.conn.execute("DROP TABLE tweetkb_seen_ids")
+        self._commit()
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM bookmarks WHERE is_deleted = 0 AND is_active = 0"
+        ).fetchone()
+        return int(row["n"])
+
     def replace_bookmark_links(self, bookmark_id: int, links: tuple[str, ...]) -> None:
         self.conn.execute("DELETE FROM bookmark_links WHERE bookmark_id = ?", (bookmark_id,))
         self._store_bookmark_links(bookmark_id, links)
+        self._commit()
 
     def upsert_link(self, url: str) -> int | None:
         if not url:
@@ -182,17 +279,19 @@ class Store:
 
         domain = ""
         try:
-            domain = urlparse(url).netloc.lower().removeprefix("www.")
+            domain = (urlparse(url).hostname or "").lower().removeprefix("www.")
         except Exception:
             pass
         now = datetime.now(timezone.utc).isoformat()
+        normalized = normalize_link_url(url)
         self.conn.execute(
-            """INSERT INTO links(url, domain, first_seen_at, last_seen_at)
-               VALUES (?, ?, ?, ?)
+            """INSERT INTO links(url, normalized_url, domain, first_seen_at, last_seen_at)
+               VALUES (?, ?, ?, ?, ?)
                ON CONFLICT(url) DO UPDATE SET
+                 normalized_url=excluded.normalized_url,
                  domain=COALESCE(excluded.domain, links.domain),
                  last_seen_at=excluded.last_seen_at""",
-            (url, domain, now, now),
+            (url, normalized, domain, now, now),
         )
         self._commit()
         row = self.conn.execute("SELECT id FROM links WHERE url = ?", (url,)).fetchone()
@@ -391,9 +490,9 @@ class Store:
         sql = "SELECT DISTINCT b.* FROM bookmarks b " + " ".join(joins)
         sql += " WHERE " + " AND ".join(where)
         sql += " ORDER BY b.captured_at DESC, b.id DESC"
-        if limit:
+        if limit is not None:
             sql += " LIMIT ?"
-            params.append(limit)
+            params.append(max(0, int(limit)))
         return list(self.conn.execute(sql, params))
 
     def set_classifications(
@@ -458,15 +557,18 @@ class Store:
         review_state: str | None = None,
         limit: int | None = None,
         offset: int = 0,
-    ) -> list[sqlite3.Row]:
+        include_inactive: bool = False,
+    ) -> list[dict[str, Any]]:
         params: list[Any] = []
         where = ["b.is_deleted = 0"]
-        join = ""
+        joins: list[str] = []
+        if not include_inactive:
+            where.append("b.is_active = 1")
 
         if category:
-            where.append("c.slug = ?")
+            where.append("c.category_slug = ?")
             params.append(category)
-            join = "JOIN classifications c ON c.bookmark_id = b.id AND c.is_primary = 1"
+            joins.append("JOIN classifications c ON c.bookmark_id = b.id AND c.is_primary = 1")
         if needs_review is not None:
             where.append("b.needs_review = ?")
             params.append(1 if needs_review else 0)
@@ -474,17 +576,33 @@ class Store:
             where.append("b.review_state = ?")
             params.append(review_state)
         if q:
-            join = "JOIN bookmarks_fts f ON f.rowid = b.id"
-            where.append("bookmarks_fts MATCH ?")
-            params.append(q)
+            joins.append("JOIN bookmarks_fts ON bookmarks_fts.rowid = b.id")
+            match_query = _fts_match_query(q)
+            if match_query:
+                where.append("bookmarks_fts MATCH ?")
+                params.append(match_query)
+            else:
+                where.append("0")
 
-        sql = f"SELECT DISTINCT b.* FROM bookmarks b {join}"
+        sql = f"""SELECT DISTINCT b.*,
+          IFNULL((
+            SELECT c.category_slug FROM classifications c
+            WHERE c.bookmark_id = b.id AND c.is_primary = 1
+            LIMIT 1
+          ), '') AS category,
+          IFNULL((
+            SELECT c.confidence FROM classifications c
+            WHERE c.bookmark_id = b.id AND c.is_primary = 1
+            LIMIT 1
+          ), 0.0) AS confidence
+          FROM bookmarks b {' '.join(joins)}"""
         if where:
             sql += " WHERE " + " AND ".join(where)
         sql += " ORDER BY b.captured_at DESC, b.id DESC"
-        if limit:
-            sql += f" LIMIT {limit} OFFSET {offset}"
-        return list(self.conn.execute(sql, params))
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params.extend([max(0, int(limit)), max(0, int(offset))])
+        return [dict(row) for row in self.conn.execute(sql, params)]
 
     def list_bookmarks_for_analysis(
         self,
@@ -631,36 +749,71 @@ class Store:
     def get_category(self, slug: str) -> sqlite3.Row | None:
         return self.conn.execute("SELECT * FROM categories WHERE slug = ?", (slug,)).fetchone()
 
-    def get_clusters(self) -> list[sqlite3.Row]:
+    def get_clusters(self, *, active_only: bool = True) -> list[sqlite3.Row]:
+        if active_only:
+            return list(
+                self.conn.execute(
+                    """SELECT c.* FROM clusters c
+                       WHERE EXISTS (
+                         SELECT 1 FROM cluster_members cm
+                         JOIN bookmarks b ON b.id = cm.bookmark_id
+                         WHERE cm.cluster_id = c.id AND b.is_deleted = 0 AND b.is_active = 1
+                       )
+                       ORDER BY c.created_at DESC"""
+                )
+            )
         return list(self.conn.execute("SELECT * FROM clusters ORDER BY created_at DESC"))
 
-    def get_cluster_members(self, cluster_id: int) -> list[sqlite3.Row]:
+    def get_cluster_members(
+        self, cluster_id: int, *, active_only: bool = True
+    ) -> list[sqlite3.Row]:
+        where = "cm.cluster_id = ? AND b.is_deleted = 0"
+        if active_only:
+            where += " AND b.is_active = 1"
         return list(
             self.conn.execute(
-                """SELECT b.*, cm.score FROM bookmarks b
+                f"""SELECT b.*, cm.score FROM bookmarks b
                    JOIN cluster_members cm ON cm.bookmark_id = b.id
-                   WHERE cm.cluster_id = ?
+                   WHERE {where}
                    ORDER BY cm.score DESC""",
                 (cluster_id,),
             )
         )
 
-    def get_projects(self, status: str | None = None) -> list[sqlite3.Row]:
+    def get_projects(
+        self, status: str | None = None, *, active_only: bool = True
+    ) -> list[sqlite3.Row]:
+        where = ["1 = 1"]
+        params: list[object] = []
         if status:
-            return list(
-                self.conn.execute(
-                    "SELECT * FROM project_ideas WHERE status = ? ORDER BY confidence DESC",
-                    (status,),
-                )
+            where.append("p.status = ?")
+            params.append(status)
+        if active_only:
+            where.append(
+                """EXISTS (
+                  SELECT 1 FROM project_sources ps
+                  JOIN bookmarks b ON b.id = ps.bookmark_id
+                  WHERE ps.project_id = p.id AND b.is_deleted = 0 AND b.is_active = 1
+                )"""
             )
-        return list(self.conn.execute("SELECT * FROM project_ideas ORDER BY confidence DESC"))
-
-    def get_project_sources(self, project_id: int) -> list[sqlite3.Row]:
         return list(
             self.conn.execute(
-                """SELECT b.*, ps.role FROM bookmarks b
+                f"SELECT p.* FROM project_ideas p WHERE {' AND '.join(where)} ORDER BY p.confidence DESC",
+                params,
+            )
+        )
+
+    def get_project_sources(
+        self, project_id: int, *, active_only: bool = True
+    ) -> list[sqlite3.Row]:
+        where = "ps.project_id = ? AND b.is_deleted = 0"
+        if active_only:
+            where += " AND b.is_active = 1"
+        return list(
+            self.conn.execute(
+                f"""SELECT b.*, ps.role FROM bookmarks b
                    JOIN project_sources ps ON ps.bookmark_id = b.id
-                   WHERE ps.project_id = ?""",
+                   WHERE {where}""",
                 (project_id,),
             )
         )
@@ -691,12 +844,15 @@ class Store:
             )
         )
 
-    def get_top_entities(self, limit: int = 20) -> list[sqlite3.Row]:
+    def get_top_entities(self, limit: int = 20, *, active_only: bool = True) -> list[sqlite3.Row]:
+        active = " AND b.is_active = 1" if active_only else ""
         return list(
             self.conn.execute(
-                """SELECT e.*, COUNT(be.bookmark_id) as mention_count
+                f"""SELECT e.*, COUNT(be.bookmark_id) as mention_count
                    FROM entities e
                    JOIN bookmark_entities be ON be.entity_id = e.id
+                   JOIN bookmarks b ON b.id = be.bookmark_id
+                   WHERE b.is_deleted = 0{active}
                    GROUP BY e.id
                    ORDER BY mention_count DESC
                    LIMIT ?""",
@@ -704,13 +860,14 @@ class Store:
             )
         )
 
-    def get_top_authors(self, limit: int = 20) -> list[sqlite3.Row]:
+    def get_top_authors(self, limit: int = 20, *, active_only: bool = True) -> list[sqlite3.Row]:
+        active = " AND b.is_active = 1" if active_only else ""
         return list(
             self.conn.execute(
-                """SELECT a.*, COUNT(b.id) as actual_bookmark_count
+                f"""SELECT a.*, COUNT(b.id) as actual_bookmark_count
                    FROM authors a
                    JOIN bookmarks b ON b.author_id = a.id
-                   WHERE b.is_deleted = 0
+                   WHERE b.is_deleted = 0{active}
                    GROUP BY a.id
                    ORDER BY actual_bookmark_count DESC
                    LIMIT ?""",
@@ -718,17 +875,18 @@ class Store:
             )
         )
 
-    def get_top_domains(self, limit: int = 20) -> list[sqlite3.Row]:
+    def get_top_domains(self, limit: int = 20, *, active_only: bool = True) -> list[sqlite3.Row]:
         from .search import NOISE_LINK_HOSTS
 
         noise = sorted(NOISE_LINK_HOSTS)
+        active = " AND b.is_active = 1" if active_only else ""
         return list(
             self.conn.execute(
                 f"""SELECT l.domain, COUNT(DISTINCT bl.bookmark_id) as link_count
                    FROM links l
                    JOIN bookmark_links bl ON bl.link_id = l.id
                    JOIN bookmarks b ON b.id = bl.bookmark_id
-                   WHERE b.is_deleted = 0 AND IFNULL(l.domain, '') != ''
+                   WHERE b.is_deleted = 0{active} AND IFNULL(l.domain, '') != ''
                      AND lower(l.domain) NOT IN ({",".join("?" * len(noise))})
                    GROUP BY l.domain
                    ORDER BY link_count DESC
@@ -739,16 +897,30 @@ class Store:
 
     def stats(self) -> dict[str, Any]:
         total = self.conn.execute("SELECT count(*) c FROM bookmarks WHERE is_deleted = 0").fetchone()["c"]
-        needs_review = self.conn.execute("SELECT count(*) c FROM bookmarks WHERE needs_review = 1 AND is_deleted = 0").fetchone()["c"]
-        approved = self.conn.execute("SELECT count(*) c FROM bookmarks WHERE review_state = 'approved' AND is_deleted = 0").fetchone()["c"]
-        excluded = self.conn.execute("SELECT count(*) c FROM bookmarks WHERE review_state = 'excluded' AND is_deleted = 0").fetchone()["c"]
-        archived = self.conn.execute("SELECT count(*) c FROM bookmarks WHERE is_archived = 1 AND is_deleted = 0").fetchone()["c"]
+        active = self.conn.execute(
+            "SELECT count(*) c FROM bookmarks WHERE is_deleted = 0 AND is_active = 1"
+        ).fetchone()["c"]
+        inactive = self.conn.execute(
+            "SELECT count(*) c FROM bookmarks WHERE is_deleted = 0 AND is_active = 0"
+        ).fetchone()["c"]
+        needs_review = self.conn.execute(
+            "SELECT count(*) c FROM bookmarks WHERE needs_review = 1 AND is_deleted = 0 AND is_active = 1"
+        ).fetchone()["c"]
+        approved = self.conn.execute(
+            "SELECT count(*) c FROM bookmarks WHERE review_state = 'approved' AND is_deleted = 0 AND is_active = 1"
+        ).fetchone()["c"]
+        excluded = self.conn.execute(
+            "SELECT count(*) c FROM bookmarks WHERE review_state = 'excluded' AND is_deleted = 0 AND is_active = 1"
+        ).fetchone()["c"]
+        archived = self.conn.execute(
+            "SELECT count(*) c FROM bookmarks WHERE is_archived = 1 AND is_deleted = 0 AND is_active = 1"
+        ).fetchone()["c"]
 
         cats = self.conn.execute(
-            """SELECT c.slug, c.label, COUNT(cl.id) as count
+            """SELECT c.slug, c.label, COUNT(b.id) as count
                FROM categories c
                LEFT JOIN classifications cl ON cl.category_slug = c.slug AND cl.is_primary = 1
-               LEFT JOIN bookmarks b ON b.id = cl.bookmark_id AND b.is_deleted = 0
+               LEFT JOIN bookmarks b ON b.id = cl.bookmark_id AND b.is_deleted = 0 AND b.is_active = 1
                GROUP BY c.id
                ORDER BY count DESC"""
         ).fetchall()
@@ -756,11 +928,28 @@ class Store:
         entities = self.get_top_entities(limit=10)
         authors = self.get_top_authors(limit=10)
         domains = self.get_top_domains(limit=10)
-        projects = self.conn.execute("SELECT count(*) c FROM project_ideas WHERE status = 'candidate'").fetchone()["c"]
-        clusters = self.conn.execute("SELECT count(*) c FROM clusters").fetchone()["c"]
+        projects = self.conn.execute(
+            """SELECT count(*) c FROM project_ideas p
+               WHERE p.status = 'candidate'
+                 AND EXISTS (
+                   SELECT 1 FROM project_sources ps
+                   JOIN bookmarks b ON b.id = ps.bookmark_id
+                   WHERE ps.project_id = p.id AND b.is_deleted = 0 AND b.is_active = 1
+                 )"""
+        ).fetchone()["c"]
+        clusters = self.conn.execute(
+            """SELECT count(*) c FROM clusters c
+               WHERE EXISTS (
+                 SELECT 1 FROM cluster_members cm
+                 JOIN bookmarks b ON b.id = cm.bookmark_id
+                 WHERE cm.cluster_id = c.id AND b.is_deleted = 0 AND b.is_active = 1
+               )"""
+        ).fetchone()["c"]
 
         return {
             "total": total,
+            "active": active,
+            "inactive": inactive,
             "needs_review": needs_review,
             "approved": approved,
             "excluded": excluded,
@@ -773,10 +962,13 @@ class Store:
             "top_domains": [{"domain": r["domain"], "count": r["link_count"]} for r in domains],
         }
 
-    def review_bookmark(self, bookmark_id: int, state: str, note: str = "") -> None:
+    def review_bookmark(
+        self, bookmark_id: int, state: str, note: str = "", exportable: bool | None = None
+    ) -> None:
         self.conn.execute(
-            "UPDATE bookmarks SET review_state = ?, review_note = ?, needs_review = 0, updated_at = datetime('now') WHERE id = ?",
-            (state, note, bookmark_id),
+            "UPDATE bookmarks SET review_state = ?, review_note = ?, needs_review = 0, "
+            "is_exportable = COALESCE(?, is_exportable), updated_at = datetime('now') WHERE id = ?",
+            (state, note, None if exportable is None else (1 if exportable else 0), bookmark_id),
         )
         self._commit()
 

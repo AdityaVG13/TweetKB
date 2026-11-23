@@ -30,6 +30,9 @@ build/
 *.sqlite3
 *.db
 *.bak
+# Archive-derived search regression corpora.
+search-eval*.json
+.search-eval*.json
 
 # Local design mockups. They are not product docs and may contain archive text.
 sketches/

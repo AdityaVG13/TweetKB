@@ -26,7 +26,8 @@ def apply_review_action(store, bookmark_id: int, action: str, note: str = "") ->
     if action not in REVIEW_ACTIONS:
         return False
     state = REVIEW_ACTIONS[action].value
-    store.review_bookmark(bookmark_id, state, note)
+    exportable = False if action == "exclude" else True if action in {"approve", "unmark"} else None
+    store.review_bookmark(bookmark_id, state, note, exportable=exportable)
     return True
 
 
