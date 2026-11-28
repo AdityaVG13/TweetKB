@@ -363,7 +363,7 @@ def _overlap_and_fuzzy_hits(
         return ()
     hits: list[tuple[str, float, str]] = []
     for slug, word, parts in compiled.phrases:
-        if word in lower:
+        if word.lower() in lower:
             continue
         overlap = sum(1 for part in parts if part.lower() in tokens)
         ratio = overlap / len(parts)
@@ -372,7 +372,7 @@ def _overlap_and_fuzzy_hits(
     verified = _verified_fuzzy_pairs(tokens, compiled)
     if verified:
         for slug, word, target in compiled.singles:
-            if word in lower or target in tokens:
+            if word.lower() in lower or target in tokens:
                 continue
             for token in tokens:
                 if len(token) >= 5 and abs(len(token) - len(target)) <= 2:

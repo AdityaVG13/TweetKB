@@ -232,7 +232,7 @@ def start_normal_chrome_debug(
 ) -> None:
     for path in (
         browser_profile / "DevToolsActivePort",
-        BROWSER_HARNESS_PROFILE / "DevToolsActivePort",
+        default_harness_profile() / "DevToolsActivePort",
     ):
         try:
             path.unlink()

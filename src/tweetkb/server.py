@@ -83,24 +83,7 @@ def origin_allowed(origin: str | None, host: str, server_port: int) -> bool:
 
 def _bookmark_payload(store: Store, row) -> dict:
     """Return one API row without assuming legacy JSON columns exist."""
-    payload = dict(row)
-    bookmark_id = int(payload["id"])
-    classifications = store.get_bookmark_classifications(bookmark_id)
-    primary = next(
-        (item for item in classifications if item["is_primary"]),
-        classifications[0] if classifications else None,
-    )
-    payload["category"] = primary["category_slug"] if primary else ""
-    payload["confidence"] = float(primary["confidence"] or 0.0) if primary else 0.0
-    payload["links"] = [
-        {"url": link["url"], "domain": link["domain"] or ""}
-        for link in store.get_bookmark_links(bookmark_id)
-    ]
-    payload["entities"] = [
-        entity["name"] for entity in store.get_bookmark_entities(bookmark_id)
-    ]
-    payload["use_cases"] = []
-    return payload
+    return _bookmark_payloads(store, [row])[0]
 
 
 def _page_int(raw: str | None, default: int, minimum: int, maximum: int | None = None) -> int:
