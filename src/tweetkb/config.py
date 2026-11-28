@@ -54,7 +54,7 @@ def load_config(config_path: Path | None = None) -> dict[str, Any]:
         "database": {"path": "data/bookmarks.sqlite3"},
         "browser": {
             "app": "Google Chrome",
-            "profile": str(Path.home() / "Library/Application Support/Google/Chrome"),
+            "profile": "",
             "debug_port": 9222,
         },
         "collect": {

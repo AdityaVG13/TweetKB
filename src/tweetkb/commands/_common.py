@@ -4,8 +4,8 @@ from __future__ import annotations
 import argparse
 import sys
 from datetime import date
-from pathlib import Path
 
+from ..chrome_debug import resolve_browser_profile
 from ..collector import BrowserHarnessCollector
 from ..config import load_config
 
@@ -58,10 +58,11 @@ def _print_analysis_result(result: dict) -> None:
 def _make_collector(store, args):
     config = load_config()
     browser_cfg = config.get("browser", {})
+    app = args.browser_app or browser_cfg.get("app", "Google Chrome")
     return BrowserHarnessCollector(
         store,
-        browser_app=args.browser_app or browser_cfg.get("app", "Google Chrome"),
-        browser_profile=args.browser_profile or Path(browser_cfg.get("profile", "")),
+        browser_app=app,
+        browser_profile=resolve_browser_profile(app, args.browser_profile or browser_cfg.get("profile") or None),
         debug_port=args.debug_port or browser_cfg.get("debug_port", 9222),
         allow_chrome_restart=bool(getattr(args, "allow_chrome_restart", False)),
     )

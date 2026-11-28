@@ -63,23 +63,28 @@ uv run tweetkb collect --limit 100 --batch-size 20
 ## Browser Modes
 
 Interactive collection defaults to `apple-events`, which reads your already-open
-normal Chrome `https://x.com/i/history` tab. Use this when your normal browser
+browser tab at `https://x.com/i/history`. Use this when your normal browser
 is already logged in to X.
 
 With `--all`, collection stops after it reaches already-saved bookmark history.
 Use `--no-stop-at-existing` only when you intentionally want a full timeline
 rescan.
 
-Normal Chrome profile:
+Any Chromium browser works. `--browser-app` picks the browser (default
+`Google Chrome`); `--browser-profile` overrides the stock profile directory
+when yours lives elsewhere. Unknown browsers fail fast naming the flag
+instead of reading the wrong profile.
+
+Already-running browser, with remote debugging:
 
 ```bash
 tweetkb chrome-debug
 tweetkb collect --normal-chrome --existing-tab --limit 100
 ```
 
-`--normal-chrome` on its own drives an already-running Chrome and never restarts
+`--normal-chrome` on its own drives the already-running browser and never restarts
 it; if CDP is unavailable it falls back to Apple Events. `tweetkb chrome-debug`
-or `collect --normal-chrome --allow-chrome-restart` closes and reopens Chrome
+or `collect --normal-chrome --allow-chrome-restart` closes and reopens the browser
 with remote debugging, so save open work first.
 
 Default managed profile:
@@ -124,9 +129,9 @@ browser-harness --doctor
 Common fixes:
 
 - `browser-harness not on PATH`: run `uv tool update-shell`, then restart the shell.
-- Login page opens: log in to X/Twitter in the opened Chrome profile, then rerun collection.
+- Login page opens: log in to X/Twitter in the opened browser profile, then rerun collection.
 - Empty collection: open `https://x.com/i/history` in the same profile and confirm bookmarks are visible.
-- Chrome asks about remote debugging: click allow, then rerun the command.
+- Browser asks about remote debugging: click allow, then rerun the command.
 - Normal Chrome attach is flaky: use the default managed profile instead.
 - Apple Events fails on macOS: allow Chrome automation in System Settings.
 

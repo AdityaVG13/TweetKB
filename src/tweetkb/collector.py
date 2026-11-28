@@ -176,6 +176,7 @@ class BrowserHarnessCollector:
 
             payload = collect_headless(
                 extractor_js(),
+                browser_app=self.browser_app,
                 profile_root=self.browser_profile,
                 clone_dir=self.store.path.parent / "chrome-profile",
                 limit=limit,

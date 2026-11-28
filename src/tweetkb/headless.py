@@ -35,18 +35,17 @@ SESSION_NAMES = {
 }
 
 
-def chrome_binary() -> Path:
-    candidates = [
-        Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
-        Path("/Applications/Chromium.app/Contents/MacOS/Chromium"),
-    ]
-    which = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("google-chrome-stable")
-    if which:
-        candidates.append(Path(which))
-    for path in candidates:
-        if path.exists():
-            return path
-    raise RuntimeError("Chrome/Chromium binary not found")
+def chrome_binary(app: str = "Google Chrome") -> Path:
+    """Locate a Chromium executable, searching PATH then macOS bundles."""
+    from .chrome_debug import find_browser_binary
+
+    found = find_browser_binary(app)
+    if found is not None:
+        return found
+    raise RuntimeError(
+        f"{app} executable not found (checked PATH and /Applications). "
+        "Install a Chromium browser or pass its location via PATH."
+    )
 
 
 def clone_logged_in_profile(source: Path, dest: Path) -> Path:
@@ -76,11 +75,13 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def launch_headless_chrome(user_data_dir: Path, url: str = BOOKMARKS_URL) -> tuple[subprocess.Popen[str], int]:
+def launch_headless_chrome(
+    user_data_dir: Path, url: str = BOOKMARKS_URL, browser_app: str = "Google Chrome"
+) -> tuple[subprocess.Popen[str], int]:
     port = _free_port()
     proc = subprocess.Popen(
         [
-            str(chrome_binary()),
+            str(chrome_binary(browser_app)),
             "--headless=new",
             "--disable-gpu",
             "--no-first-run",
@@ -103,10 +104,10 @@ def launch_headless_chrome(user_data_dir: Path, url: str = BOOKMARKS_URL) -> tup
                     return proc, port
         except Exception:
             if proc.poll() is not None:
-                raise RuntimeError("Headless Chrome exited before DevTools came up")
+                raise RuntimeError(f"Headless {browser_app} exited before DevTools came up")
             time.sleep(0.2)
     proc.terminate()
-    raise RuntimeError("Headless Chrome DevTools did not start")
+    raise RuntimeError(f"Headless {browser_app} DevTools did not start")
 
 
 def list_pages(port: int) -> list[dict[str, Any]]:
@@ -233,6 +234,7 @@ class DevTools:
 def collect_headless(
     extractor_js: str,
     *,
+    browser_app: str = "Google Chrome",
     profile_root: Path,
     clone_dir: Path,
     limit: int | None,
@@ -245,7 +247,7 @@ def collect_headless(
 ) -> dict[str, Any]:
     clone_logged_in_profile(profile_root, clone_dir)
     try:
-        proc, port = launch_headless_chrome(clone_dir)
+        proc, port = launch_headless_chrome(clone_dir, browser_app=browser_app)
     except Exception:
         shutil.rmtree(clone_dir, ignore_errors=True)
         raise

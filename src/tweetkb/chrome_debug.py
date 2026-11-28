@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import socket
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -21,6 +23,91 @@ DEFAULT_BROWSER_PROFILE = Path(
 )
 DEFAULT_BROWSER_DEBUG_PORT = int(os.environ.get("TWEETKB_BROWSER_DEBUG_PORT", "9222"))
 BROWSER_HARNESS_PROFILE = Path.home() / ".browser-harness/chrome-profiles/default"
+
+# Profile directories per Chromium browser, per platform, relative to home.
+# Any Chromium works: a known name resolves here, anything else needs
+# --browser-profile. macOS paths verified against stock installs; Linux and
+# Windows follow each vendor's documented user-data location.
+CHROMIUM_PROFILE_DIRS: dict[str, dict[str, str]] = {
+    "darwin": {
+        "Google Chrome": "Library/Application Support/Google/Chrome",
+        "Chromium": "Library/Application Support/Chromium",
+        "Brave Browser": "Library/Application Support/BraveSoftware/Brave-Browser",
+        "Arc": "Library/Application Support/Arc",
+        "Microsoft Edge": "Library/Application Support/Microsoft Edge",
+        "Vivaldi": "Library/Application Support/Vivaldi",
+        "Thorium": "Library/Application Support/Thorium",
+    },
+    "linux": {
+        "Google Chrome": ".config/google-chrome",
+        "Chromium": ".config/chromium",
+        "Brave Browser": ".config/BraveSoftware/Brave-Browser",
+        "Microsoft Edge": ".config/microsoft-edge",
+        "Vivaldi": ".config/vivaldi",
+        "Thorium": ".config/thorium",
+    },
+    "win32": {
+        "Google Chrome": "AppData/Local/Google/Chrome/User Data",
+        "Chromium": "AppData/Local/Chromium/User Data",
+        "Brave Browser": "AppData/Local/BraveSoftware/Brave-Browser/User Data",
+        "Microsoft Edge": "AppData/Local/Microsoft/Edge/User Data",
+        "Vivaldi": "AppData/Local/Vivaldi/User Data",
+        "Thorium": "AppData/Local/Thorium/User Data",
+    },
+}
+
+# Executable names for PATH lookup per browser. macOS .app bundles resolve
+# generically (/Applications/<name>.app/Contents/MacOS/<name>), so this only
+# lists the names each browser uses on PATH.
+CHROMIUM_WHICH_NAMES: dict[str, tuple[str, ...]] = {
+    "Google Chrome": ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"),
+    "Chromium": ("chromium", "chromium-browser"),
+    "Brave Browser": ("brave-browser", "brave"),
+    "Arc": ("arc",),
+    "Microsoft Edge": ("microsoft-edge", "microsoft-edge-stable"),
+    "Vivaldi": ("vivaldi", "vivaldi-stable"),
+    "Thorium": ("thorium", "thorium-browser"),
+}
+
+
+def default_profile_for(app: str, *, platform: str | None = None, home: Path | None = None) -> Path | None:
+    """Return the stock profile directory for a known Chromium, else None."""
+    dirs = CHROMIUM_PROFILE_DIRS.get(platform or sys.platform)
+    if not dirs:
+        return None
+    relative = dirs.get(app)
+    if relative is None:
+        return None
+    return (home or Path.home()) / relative
+
+
+def find_browser_binary(app: str) -> Path | None:
+    """Locate a Chromium executable by PATH names, then macOS bundle."""
+    for name in (app, *CHROMIUM_WHICH_NAMES.get(app, ())):
+        found = shutil.which(name)
+        if found:
+            return Path(found)
+    bundle = Path(f"/Applications/{app}.app/Contents/MacOS/{app}")
+    if bundle.exists():
+        return bundle
+    return None
+
+
+def resolve_browser_profile(app: str, explicit: str | Path | None = None, *, home: Path | None = None) -> Path:
+    """Resolve which profile directory collection reads session files from.
+
+    Precedence: explicit flag/config value, TWEETKB_BROWSER_PROFILE, then the
+    stock location for the browser. Unknown browsers fail here with the fix
+    instead of silently reading the wrong profile.
+    """
+    if explicit:
+        return Path(explicit).expanduser()
+    if from_env := os.environ.get("TWEETKB_BROWSER_PROFILE"):
+        return Path(from_env).expanduser()
+    found = default_profile_for(app, home=home)
+    if found is not None:
+        return found
+    raise ValueError(f"Unknown browser {app!r}: pass --browser-profile with the profile directory")
 
 
 def default_harness_profile() -> Path:

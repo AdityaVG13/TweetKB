@@ -1,6 +1,7 @@
 # TweetKB
 
-Saved X bookmarks rot in a timeline you can't search. TweetKB turns them into a private, local knowledge base: collect, classify, review, export.
+X bookmarks pile up and you can't search them. TweetKB keeps them in a local
+database you can search, classify, review, and export.
 
 <p>
   <a href="https://github.com/AdityaVG13/TweetKB/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/AdityaVG13/TweetKB?style=flat-square"></a>
@@ -12,21 +13,22 @@ Saved X bookmarks rot in a timeline you can't search. TweetKB turns them into a 
 | --- | --- |
 | Browser-only, newest-first, no search | Local SQLite: full text, links, authors, timestamps |
 | A pile of links you'll never reopen | Offline categories, entities, summaries, "why it matters" |
-| No review, no triage | Needs-review queue, confidence scores, state machine |
+| No review, no triage | Needs-review queue, confidence scores, review states |
 | Stuck inside X | Obsidian, Logseq, Markdown, JSONL, CSV, or an interactive HTML spec |
 
-No X password needed, no bookmark database shipped, nothing uploaded unless you enable a cloud provider.
+Collection reads your logged-in browser, so there is no X password to enter.
+Nothing leaves your machine unless you turn on a cloud provider.
 
 ## Install
 
-Requires Python 3.11+, `uv`, and Chrome or Chromium for collection.
+Requires Python 3.11+, `uv`, and any Chromium browser for collection.
 
 ```bash
 uv tool install git+https://github.com/AdityaVG13/TweetKB.git
 uv tool update-shell
 ```
 
-From source (develop + still type `tweetkb`, not `uv run tweetkb`):
+From source (this also installs the `tweetkb` command):
 
 ```bash
 git clone https://github.com/AdityaVG13/TweetKB.git TweetKB
@@ -46,7 +48,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 
 ```bash
 tweetkb init                        # ~/.local/share/tweetkb/bookmarks.sqlite3
-tweetkb collect --all               # reads your logged-in Chrome, then analyzes
+tweetkb collect --all               # reads your logged-in browser, then analyzes
 tweetkb search rust --json
 tweetkb tui                         # search, open, relate; c manages categories
 tweetkb serve                       # review UI at http://127.0.0.1:8765
@@ -74,7 +76,7 @@ Search tokens are AND by default (`--any` for OR): `from:` author, `cat:` primar
 
 ## Categories
 
-21 built-ins ship; add yours when bookmarks cover other interests:
+TweetKB comes with 21 built-in categories. Add yours when your bookmarks cover other interests:
 
 ```bash
 tweetkb category list
@@ -86,7 +88,13 @@ Rules live in the database and match offline: exact keywords, multi-word overlap
 
 ## Collection
 
-macOS default drives your already-running Chrome via Apple Events (enable JavaScript from Apple Events in Chrome). `--headless` clones the logged-in profile beside the database, runs a background Chrome, and deletes the copy after. `--normal-chrome` uses remote debugging when available and falls back to Apple Events; `--allow-chrome-restart` permits relaunching Chrome.
+On macOS the default drives your already-running browser through Apple Events
+(the browser must allow JavaScript from Apple Events). Any Chromium works:
+`--browser-app "Brave Browser"` picks the browser, `--browser-profile` points
+at your profile when it lives elsewhere. `--headless` copies the logged-in
+profile beside the database, runs a background copy, and deletes it after.
+`--normal-chrome` uses remote debugging when available and falls back to Apple
+Events; `--allow-chrome-restart` permits relaunching the browser.
 
 `--all` skips already-saved re-bookmarks at the top and stops after `--stop-after-known` known tweets in a row at the old end; `--no-stop-at-existing` rescans everything. `--reconcile` after a full scan marks unseen rows inactive instead of deleting them. If Chrome sits on `/i/bookmarks`, that alias still resolves; the live page is `/i/history`.
 
@@ -100,7 +108,7 @@ tweetkb review approve 1234567890123456789
 tweetkb review junk --limit 25
 ```
 
-Low-confidence items land in the needs-review queue (`NEW`, `NEEDS_REVIEW`); terminal states can't re-enter silently. The web UI pages server-side with sort and filters, and saves update the page in place. It has no login and binds loopback by default — keep it there unless authentication sits in front.
+Low-confidence items land in the needs-review queue (`NEW`, `NEEDS_REVIEW`); finished items never re-enter on their own. The web UI has no login and listens on loopback by default. Keep it that way unless you put authentication in front of it.
 
 ## Export
 
@@ -116,7 +124,7 @@ tweetkb export --adapter csv --vault ./exports/csv --include-category ai-agents,
 
 ## Privacy
 
-- The repo tracks `data/.gitkeep`, never a database. Runtime data, exports, vaults, profiles, cookies, `.env`, and `tweetkb.toml` are git-ignored.
+- The repo tracks only `data/.gitkeep`. Databases, exports, vaults, profiles, cookies, `.env`, and `tweetkb.toml` stay out of git.
 - Collection is read-only scrolling and reading. The single write to X is `tweetkb unbookmark --ids … --yes`; local rows stay.
 - Cloud providers (OpenAI, Ollama endpoints) run only when you select them. Everything else is local hash + SQLite.
 
@@ -127,15 +135,16 @@ tweetkb export --adapter csv --vault ./exports/csv --include-category ai-agents,
 | `Run 'tweetkb init' first`, or a command fails on a missing database | `tweetkb init` (or pass `--db` / `TWEETKB_DB`) |
 | `browser-harness executable was not found on PATH` | Install `browser-harness` 0.1.0+ and re-open the shell; `tweetkb doctor` shows the detected version |
 | `browser-harness profile not found` | Run `browser-harness --setup`, or point `BROWSER_HARNESS_PROFILE` at the managed profile |
-| Apple Events collection does nothing | Chrome must allow JavaScript from Apple Events |
+| Apple Events collection does nothing | The browser must allow JavaScript from Apple Events |
+| `Unknown browser` error | Your Chromium is not in the known list; pass `--browser-profile` |
 | `tweetkb serve` port clash | `tweetkb serve --port 8766` |
 | Stale results after rule changes | `tweetkb analyze --stage classify --no-changed-only` |
 
 ## Limitations
 
-- Collection needs a logged-in Chrome with visible bookmarks; X markup changes can break selectors until updated.
+- Collection needs a logged-in Chromium browser with visible bookmarks; X markup changes can break selectors until updated.
 - Apple Events driving is macOS-only; elsewhere use `--headless` or Browser-Harness mode.
-- Classification is keyword/domain rules, not an LLM — precise and offline, but it won't infer topics no rule names. Embeddings need Ollama or OpenAI explicitly.
+- Classification is keyword and domain rules, not an LLM. It is precise and offline, but it will not infer topics that no rule names. Embeddings need Ollama or OpenAI explicitly.
 - `serve` has no authentication; loopback-only by default.
 - One X write exists (`unbookmark`); everything else never touches your account.
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+from ..config import load_config
 from ..db import Store as DBStore
 from ..server import ReviewServer
 
@@ -122,13 +123,17 @@ def _cmd_doctor(store, db_path: Path) -> int:
     if platform.system() == "Darwin":
         print("  macOS: detected (Apple Events available)")
         try:
+            app = load_config().get("browser", {}).get("app", "Google Chrome")
             import subprocess
+
             result = subprocess.run(
-                ["osascript", "-e", "tell application \"System Events\" to return name of processes"],
+                ["osascript", "-e", 'tell application "System Events" to return name of processes'],
                 capture_output=True, text=True, timeout=5
             )
-            if "Google Chrome" in result.stdout:
-                print("  Google Chrome: running")
+            if app in result.stdout:
+                print(f"  {app}: running")
+            else:
+                print(f"  {app}: not running (open it before collecting)")
         except Exception:
             pass
 

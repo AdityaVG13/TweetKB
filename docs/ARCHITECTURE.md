@@ -55,7 +55,7 @@ src/tweetkb/
   db.py                SQLite Store, connection management (transactions nest: only the outermost block commits)
   migrations.py        Schema migration framework
   collector.py         Collection orchestration (BrowserHarnessCollector)
-  browser_js.py          JavaScript payloads injected into Chrome (pure builders)
+  browser_js.py          JavaScript payloads injected into the browser (pure builders)
   chrome_debug.py      Normal-Chrome debug lifecycle: ports, CDP endpoints, launch
   analyzer.py          Pipeline orchestrator (rules compiled once per run)
   classifier.py        Compiled matcher: exact scan, token-overlap + SymSpell-style near-miss, domain boosts

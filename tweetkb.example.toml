@@ -2,8 +2,11 @@
 path = "data/bookmarks.sqlite3"
 
 [browser]
+# Any Chromium works: Google Chrome, Chromium, Brave Browser, Arc,
+# Microsoft Edge, Vivaldi, Thorium. Leave profile empty to use the stock
+# location for the app above, or set an explicit directory.
 app = "Google Chrome"
-profile = "$HOME/Library/Application Support/Google/Chrome"
+profile = ""
 debug_port = 9222
 
 [collect]

@@ -192,9 +192,10 @@ Default `--provider local-hash`. Do not switch to openai/ollama unless the user 
 
 ## Collect
 
-Needs a logged-in Chrome. Prefer `tweetkb collect --all`.
+Needs a logged-in Chromium browser (Chrome, Brave, Arc, Edge, and the rest work;
+pick with `--browser-app`, profile with `--browser-profile`). Prefer `tweetkb collect --all`.
 On macOS this uses Apple Events against the running browser.
-`--headless` copies the Chrome profile and uses a background Chrome.
+`--headless` copies the browser profile and uses a background copy.
 
 Stop rule: skip a prefix of already-saved tweets; stop after `--stop-after-known`
 already-saved tweets in a row at the older end (default 8).
