@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.0
+
+- Categories are data, not code. `tweetkb category add/remove/list` manages custom rules (keywords + domain boosts); the matcher is offline exact/overlap/near-miss/domain scoring with a `misc` fallback and 21 protected built-ins.
+- Classification compiles its rules once per run and matches with a deletion index instead of scanning every keyword per row.
+- Collection verifies the `browser-harness` executable and managed profile up front (warns below 0.1.0, fails fast on a missing profile) and commits payload, run log, and reconciliation in one transaction.
+- `tweetkb collect` chains analysis by default (`--no-analyze` opts out) after runs that save or change rows.
+- The review web UI pages and sorts server-side (`limit`/`offset`, 200 default, 1000 cap) with bulk-hydrated rows; saving a review updates the page in place instead of reloading.
+- `tweetkb category remove` deletes the removed label from bookmarks and re-runs classification on CLI, web, and TUI.
+- Migrations heal tables without history and no longer depend on the caller's SQLite row factory.
+
 ## 0.6.3
 
 - TUI hit list draws only the visible rows, so a broad search does not mount one widget per hit.
