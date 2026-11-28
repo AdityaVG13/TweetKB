@@ -225,6 +225,87 @@ def _levenshtein(a: str, b: str, limit: int = 2) -> int:
     return previous[-1]
 
 
+def _deletion_variants(token: str, max_distance: int = 2) -> set[str]:
+    """All strings formed by deleting 1..max_distance chars.
+
+    SymSpell-style delete index: two strings within edit distance d share a
+    deletion variant when both sides generate deletes up to d, so a dict
+    lookup replaces the pairwise scan. Candidates still verify with the
+    bounded Levenshtein above, keeping verdicts identical.
+    """
+    variants = set()
+    fringe = {token}
+    for _ in range(max_distance):
+        grown = set()
+        for current in fringe:
+            for i in range(len(current)):
+                grown.add(current[:i] + current[i + 1 :])
+        grown -= variants
+        variants |= grown
+        fringe = grown
+    return variants
+
+
+class CompiledRules:
+    """Rule set compiled once per analysis run.
+
+    The rules are static while the text varies per row, so everything
+    derived from the rules alone is precomputed here: exact scan list,
+    phrase parts, fuzzy delete index, and the merged domain map. Matching
+    rows against this object allocates nothing rule-derived per row.
+    """
+
+    __slots__ = ("slugs", "labels", "exact", "phrases", "singles", "domains", "fuzzy_index")
+
+    def __init__(self, rules: list[dict[str, Any]]) -> None:
+        self.slugs = tuple(rule["slug"] for rule in rules)
+        self.labels = {rule["slug"]: rule["label"] for rule in rules}
+        exact: list[tuple[str, str, float]] = []
+        phrases: list[tuple[str, str, tuple[str, ...]]] = []
+        singles: list[tuple[str, str, str]] = []
+        custom_boosts: dict[str, dict[str, float]] = {}
+        for rule in rules:
+            slug = rule["slug"]
+            for word in rule["keywords"]:
+                phrase = str(word)
+                if not phrase:
+                    continue
+                exact.append((slug, phrase, 2.0 if " " in phrase else 1.0))
+                parts = tuple(part for part in WORD_RE.findall(phrase) if len(part) > 2)
+                if len(parts) >= 2:
+                    phrases.append((slug, phrase, parts))
+                elif len(parts) == 1 and len(parts[0]) >= 5:
+                    singles.append((slug, phrase, parts[0].lower()))
+            for domain, weight in rule["domains"].items():
+                custom_boosts.setdefault(domain, {})[slug] = float(weight)
+        self.exact = tuple(exact)
+        self.phrases = tuple(phrases)
+        self.singles = tuple(singles)
+        slug_set = set(self.slugs)
+        domains: dict[str, tuple[tuple[str, float], ...]] = {}
+        for domain in set(DOMAIN_CATEGORY_BOOSTS) | set(custom_boosts):
+            boosts: dict[str, float] = {}
+            for cat, weight in DOMAIN_CATEGORY_BOOSTS.get(domain, {}).items():
+                if cat in slug_set:
+                    boosts[cat] = boosts.get(cat, 0.0) + float(weight)
+            for cat, weight in custom_boosts.get(domain, {}).items():
+                if cat in slug_set:
+                    boosts[cat] = boosts.get(cat, 0.0) + float(weight)
+            if boosts:
+                domains[domain] = tuple(boosts.items())
+        self.domains = domains
+        index: dict[str, list[tuple[str, str, str]]] = {}
+        for slug, word, target in self.singles:
+            for variant in _deletion_variants(target):
+                index.setdefault(variant, []).append((slug, word, target))
+        self.fuzzy_index = index
+
+
+def compile_rules(rules: list[dict[str, Any]] | None) -> CompiledRules:
+    """Compile a rule set once; match many rows against the result."""
+    return CompiledRules(_normalize_rules(rules))
+
+
 def _word_tokens(text: str) -> set[str]:
     return {w.lower() for w in WORD_RE.findall(text) if len(w) > 2}
 
@@ -234,17 +315,26 @@ def classify_text(
     links: list[str] | tuple[str, ...] = (),
     rules: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    return classify_compiled(text, links, compile_rules(rules))
+
+
+def classify_compiled(
+    text: str,
+    links: list[str] | tuple[str, ...],
+    compiled: CompiledRules,
+) -> dict[str, Any]:
+    """Match one row against precompiled rules. Scores identical to classify_text."""
     frozen_links = tuple(links)
     lower = text.lower()
-    active = _normalize_rules(rules)
+    tokens = _word_tokens(lower)
     hits = (
-        *_keyword_hits(lower, active),
-        *_fuzzy_token_hits(lower, active),
-        *_domain_hits(frozen_links, active),
+        *_exact_hits(lower, compiled),
+        *_overlap_and_fuzzy_hits(lower, tokens, compiled),
+        *_compiled_domain_hits(frozen_links, compiled),
         *_structure_hits(frozen_links),
     )
-    scores: dict[str, float] = {rule["slug"]: 0.0 for rule in active}
-    signals: dict[str, list[str]] = {rule["slug"]: [] for rule in active}
+    scores: dict[str, float] = {slug: 0.0 for slug in compiled.slugs}
+    signals: dict[str, list[str]] = {slug: [] for slug in compiled.slugs}
     for cat, weight, signal in hits:
         if cat not in scores:
             continue
@@ -254,75 +344,80 @@ def classify_text(
     return _classification_from_scores(text, frozen_links, scores, signals, fallback)
 
 
-def _keyword_hits(lower: str, rules: list[dict[str, Any]]) -> tuple[tuple[str, float, str], ...]:
+def _exact_hits(lower: str, compiled: CompiledRules) -> tuple[tuple[str, float, str], ...]:
     return tuple(
-        (rule["slug"], 2.0 if " " in word else 1.0, f"keyword:{word}")
-        for rule in rules
-        for word in rule["keywords"]
-        if word and word in lower
+        (slug, weight, f"keyword:{word}") for slug, word, weight in compiled.exact if word in lower
     )
 
 
-def _fuzzy_token_hits(lower: str, rules: list[dict[str, Any]]) -> tuple[tuple[str, float, str], ...]:
+def _overlap_and_fuzzy_hits(
+    lower: str, tokens: set[str], compiled: CompiledRules
+) -> tuple[tuple[str, float, str], ...]:
     """Token overlap for phrases plus bounded near-miss for single tokens.
 
     Offline and deliberately conservative: phrases need at least half their
     tokens present, and near-miss only applies to tokens of 5+ characters
     within an edit distance of 2.
     """
-    tokens = _word_tokens(lower)
     if not tokens:
         return ()
     hits: list[tuple[str, float, str]] = []
-    for rule in rules:
-        for word in rule["keywords"]:
-            phrase = str(word).lower()
-            if not phrase or phrase in lower:
+    for slug, word, parts in compiled.phrases:
+        if word in lower:
+            continue
+        overlap = sum(1 for part in parts if part.lower() in tokens)
+        ratio = overlap / len(parts)
+        if ratio >= 0.5:
+            hits.append((slug, round(1.5 * ratio, 3), f"overlap:{word}"))
+    verified = _verified_fuzzy_pairs(tokens, compiled)
+    if verified:
+        for slug, word, target in compiled.singles:
+            if word in lower or target in tokens:
                 continue
-            parts = [part for part in WORD_RE.findall(phrase) if len(part) > 2]
-            if len(parts) >= 2:
-                overlap = sum(1 for part in parts if part.lower() in tokens)
-                ratio = overlap / len(parts)
-                if ratio >= 0.5:
-                    hits.append((rule["slug"], round(1.5 * ratio, 3), f"overlap:{word}"))
-            elif len(parts) == 1 and len(parts[0]) >= 5:
-                target = parts[0].lower()
-                if target in tokens:
-                    continue
-                for token in tokens:
-                    if len(token) >= 5 and abs(len(token) - len(target)) <= 2:
-                        if _levenshtein(token, target) <= 2:
-                            hits.append((rule["slug"], 0.75, f"near-miss:{word}~{token}"))
-                            break
+            for token in tokens:
+                if len(token) >= 5 and abs(len(token) - len(target)) <= 2:
+                    if (target, token) in verified:
+                        hits.append((slug, 0.75, f"near-miss:{word}~{token}"))
+                        break
     return tuple(hits)
 
 
-def _domain_hits(
-    links: tuple[str, ...], rules: list[dict[str, Any]]
+def _verified_fuzzy_pairs(
+    tokens: set[str], compiled: CompiledRules
+) -> set[tuple[str, str]]:
+    """Text (target, token) pairs whose edit distance is at most 2.
+
+    The delete index proposes candidates with shared deletion variants;
+    each candidate verifies with the bounded Levenshtein, so verdicts match
+    the old pairwise scan exactly while the scan itself becomes dict lookups.
+    """
+    pairs: set[tuple[str, str]] = set()
+    for token in tokens:
+        if len(token) < 5:
+            continue
+        for variant in _deletion_variants(token):
+            for _slug, _word, target in compiled.fuzzy_index.get(variant, ()):
+                if abs(len(token) - len(target)) <= 2 and (target, token) not in pairs:
+                    if _levenshtein(token, target) <= 2:
+                        pairs.add((target, token))
+    return pairs
+
+
+def _compiled_domain_hits(
+    links: tuple[str, ...], compiled: CompiledRules
 ) -> tuple[tuple[str, float, str], ...]:
     # X/Twitter links captured in a bookmark are almost always navigation or the
     # saved post's own media. They are not topical evidence, so they must neither
     # boost nor penalize a category.
     out: list[tuple[str, float, str]] = []
-    slugs = {rule["slug"] for rule in rules}
-    custom_boosts: dict[str, dict[str, float]] = {}
-    for rule in rules:
-        for domain, weight in rule["domains"].items():
-            custom_boosts.setdefault(domain, {})[rule["slug"]] = float(weight)
     for url in links:
         domain = link_domain(url)
         if domain in NOISE_LINK_HOSTS:
             continue
-        boosts: dict[str, float] = {cat: float(weight) for cat, weight in DOMAIN_CATEGORY_BOOSTS.get(domain, {}).items()}
-        for cat, weight in custom_boosts.get(domain, {}).items():
-            boosts[cat] = boosts.get(cat, 0.0) + weight
+        boosts = compiled.domains.get(domain)
         if not boosts:
             continue
-        out.extend(
-            (cat, float(boost), f"domain:{domain}")
-            for cat, boost in boosts.items()
-            if cat in slugs
-        )
+        out.extend((cat, float(boost), f"domain:{domain}") for cat, boost in boosts)
     return tuple(out)
 
 

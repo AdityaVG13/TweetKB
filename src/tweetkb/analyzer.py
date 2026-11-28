@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+from .classifier import compile_rules
 from .pipeline import analysis_key, analyze_document
 from .review import ReviewState, parse_review_state
 
@@ -91,6 +92,7 @@ def run_analysis(
     links_by_id = store.link_urls_for_ids(bookmark_ids)
     enrichments_by_id = store.enrichment_texts_for_ids(bookmark_ids)
     rules = store.get_category_rules() if "classify" in stages else []
+    compiled_rules = compile_rules(rules) if "classify" in stages else None
 
     with store.transaction():
         for index, row in enumerate(bookmarks, start=1):
@@ -115,7 +117,9 @@ def run_analysis(
             total += 1
             if progress and loud:
                 progress(f"analysis: {index}/{selected} processing {status_id}")
-            analysis = analyze_document(text, links, provider=provider, rules=rules)
+            analysis = analyze_document(
+                text, links, provider=provider, rules=rules, compiled_rules=compiled_rules
+            )
             counts = _persist_analysis(store, bookmark_id, analysis, active_stages, text)
             classified += counts["classified"]
             entities_added += counts["entities_added"]

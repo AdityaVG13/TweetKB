@@ -57,8 +57,8 @@ src/tweetkb/
   collector.py         Collection orchestration (BrowserHarnessCollector)
   browser_js.py          JavaScript payloads injected into Chrome (pure builders)
   chrome_debug.py      Normal-Chrome debug lifecycle: ports, CDP endpoints, launch
-  analyzer.py          Pipeline orchestrator
-  classifier.py        Multi-label classifier: database rules, token-overlap + near-miss fuzzy, domain boosts
+  analyzer.py          Pipeline orchestrator (rules compiled once per run)
+  classifier.py        Compiled matcher: exact scan, token-overlap + SymSpell-style near-miss, domain boosts
   entities.py          Entity extraction from text/links/domains
   embeddings.py        Embedding provider abstraction
   graph.py             Graph builder, edge creation

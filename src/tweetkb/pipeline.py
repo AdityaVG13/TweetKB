@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from .classifier import classify_text
+from .classifier import CompiledRules, classify_compiled, classify_text
 from .embeddings import embed_text
 from .entities import extract_entities
 from .util import stable_hash
@@ -34,10 +34,14 @@ def analyze_document(
     links: Sequence[str] = (),
     provider: str = "local-hash",
     rules: list[dict] | None = None,
+    compiled_rules: CompiledRules | None = None,
 ) -> Analysis:
     """Pure analysis. No database, no network, no LLM."""
     frozen_links = tuple(links)
-    classification = classify_text(text, frozen_links, rules=rules)
+    if compiled_rules is None:
+        classification = classify_text(text, frozen_links, rules=rules)
+    else:
+        classification = classify_compiled(text, frozen_links, compiled_rules)
     entities = tuple(extract_entities(text, frozen_links))
     vector, embed_provider, embed_model = embed_text(text, provider=provider)
     return Analysis(
