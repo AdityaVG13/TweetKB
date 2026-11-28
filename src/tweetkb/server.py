@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from .categories import CATEGORY_LABELS
-from .db import Store
+from .db import BOOKMARK_SORT_ORDERS, Store
 
 MAX_BODY_BYTES = 1_048_576
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
@@ -103,6 +103,42 @@ def _bookmark_payload(store: Store, row) -> dict:
     return payload
 
 
+def _page_int(raw: str | None, default: int, minimum: int, maximum: int | None = None) -> int:
+    try:
+        value = int(raw or "")
+    except (TypeError, ValueError):
+        return default
+    value = max(minimum, value)
+    if maximum is not None:
+        value = min(maximum, value)
+    return value
+
+
+def _bookmark_payloads(store: Store, rows) -> list[dict]:
+    """Hydrate one API page with three queries instead of three per row."""
+    rows = list(rows)
+    ids = [int(row["id"]) for row in rows]
+    by_id = {row_id: dict(row) for row_id, row in zip(ids, rows)}
+    classifications = store.classifications_for_ids(ids)
+    links = store.links_for_ids(ids)
+    entities = store.entity_names_for_ids(ids)
+    payloads = []
+    for bookmark_id in ids:
+        payload = by_id[bookmark_id]
+        items = classifications[bookmark_id]
+        primary = next(
+            (item for item in items if item["is_primary"]),
+            items[0] if items else None,
+        )
+        payload["category"] = primary["category_slug"] if primary else ""
+        payload["confidence"] = float(primary["confidence"] or 0.0) if primary else 0.0
+        payload["links"] = links[bookmark_id]
+        payload["entities"] = entities[bookmark_id]
+        payload["use_cases"] = []
+        payloads.append(payload)
+    return payloads
+
+
 class ReviewServer:
     def __init__(self, db_path: Path):
         self.db_path = db_path
@@ -132,7 +168,8 @@ class ReviewServer:
                     return
                 parsed = urlparse(self.path)
                 if parsed.path == "/api/bookmarks":
-                    self._json(self._bookmarks(parsed.query))
+                    payload, status = self._bookmarks(parsed.query)
+                    self._json(payload, status=status)
                     return
                 if parsed.path.startswith("/api/"):
                     self._json({"error": "not found"}, status=404)
@@ -292,16 +329,37 @@ class ReviewServer:
                 q = args.get("q", [""])[0] or None
                 review_arg = args.get("review", [""])[0]
                 review = True if review_arg == "1" else False if review_arg == "0" else None
+                sort = args.get("sort", ["posted"])[0]
+                if sort not in BOOKMARK_SORT_ORDERS:
+                    return {"error": f"unknown sort: {sort!r}"}, 400
+                limit = _page_int(args.get("limit", ["200"])[0], 200, 1, 1000)
+                offset = _page_int(args.get("offset", ["0"])[0], 0, 0)
                 store = Store(db_path)
-                rows = [
-                    _bookmark_payload(store, row)
-                    for row in store.list_bookmarks(category=category, needs_review=review, q=q)
-                ]
+                rows = store.list_bookmarks(
+                    category=category,
+                    needs_review=review,
+                    q=q,
+                    sort=sort,
+                    limit=limit,
+                    offset=offset,
+                )
+                total = store.count_bookmarks(category=category, needs_review=review, q=q)
+                payloads = _bookmark_payloads(store, rows)
                 stats = store.stats()
                 labels = _category_labels(store)
                 custom = [row["slug"] for row in store.get_categories() if row["is_custom"]]
                 store.close()
-                return {"bookmarks": rows, "stats": stats, "categories": labels, "custom_categories": custom}
+                return (
+                    {
+                        "bookmarks": payloads,
+                        "total": total,
+                        "has_more": offset + len(payloads) < total,
+                        "stats": stats,
+                        "categories": labels,
+                        "custom_categories": custom,
+                    },
+                    200,
+                )
 
             def _json(self, payload, status: int = 200):
                 body = json.dumps(payload).encode("utf-8")
@@ -386,7 +444,8 @@ a {{ color:#0f62fe; }}
 <input id="q" placeholder="Search">
 <select id="category"><option value="">All categories</option>{categories}</select>
 <select id="review"><option value="">All</option><option value="1">Needs review</option><option value="0">Reviewed</option></select>
-<button onclick="load()">Search</button>
+<select id="sort"><option value="posted">Newest first</option><option value="confidence_desc">Confidence ↓</option><option value="confidence_asc">Confidence ↑</option></select>
+<button onclick="load()">Search</button><button id="more" onclick="load(true)">More</button>
 <span id="stats" class="meta"></span>
 <details><summary>Categories</summary>
 <div class="row"><input id="cat-slug" placeholder="slug"><input id="cat-label" placeholder="Label"><input id="cat-keywords" placeholder="keywords, comma separated"><input id="cat-domains" placeholder="domain=weight, ..."><button onclick="addCategory()">Add</button></div>
@@ -399,15 +458,21 @@ a {{ color:#0f62fe; }}
 </main>
 <script>
 let rows = [];
+let offset = 0;
 let selected = null;
-async function load() {{
+async function load(append) {{
+  if (!append) {{ offset = 0; rows = []; }}
   const p = new URLSearchParams();
   if (q.value) p.set('q', q.value);
   if (category.value) p.set('category', category.value);
   if (review.value) p.set('review', review.value);
+  if (sort.value) p.set('sort', sort.value);
+  p.set('limit', 200);
+  p.set('offset', offset);
   const res = await fetch('/api/bookmarks?' + p.toString());
   const data = await res.json();
-  rows = data.bookmarks;
+  rows = append ? rows.concat(data.bookmarks) : data.bookmarks;
+  offset = rows.length;
   if (data.categories) {{
     const current = category.value;
     category.innerHTML = '<option value="">All categories</option>' + Object.entries(data.categories).map(([k, v]) => `<option value="${{k}}">${{escapeHtml(v)}}</option>`).join('');
@@ -416,7 +481,8 @@ async function load() {{
   if (data.custom_categories) {{
     document.getElementById('catlist').innerHTML = data.custom_categories.map(k => `<span class="pill">${{escapeHtml(k)}} <a href="#" onclick="removeCategory('${{k}}');return false">remove</a></span>`).join(' ');
   }}
-  stats.textContent = `${{data.stats.active ?? data.stats.total}} active, ${{data.stats.needs_review}} need review`;
+  stats.textContent = `${{rows.length}} of ${{data.total}} shown, ${{data.stats.needs_review}} need review`;
+  more.style.display = data.has_more ? '' : 'none';
   list.innerHTML = rows.map(r => `<div class="item" onclick="show(${{r.id}})" id="row-${{r.id}}"><strong>${{escapeHtml(r.summary || r.tweet_text.slice(0,90))}}</strong><div class="meta">@${{escapeHtml(r.author_handle || '')}} · ${{escapeHtml(r.category)}} · ${{Math.round(r.confidence*100)}}%</div></div>`).join('');
 }}
 function show(id) {{

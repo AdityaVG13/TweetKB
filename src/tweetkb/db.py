@@ -45,6 +45,45 @@ class BookmarkInput:
     links: tuple[str, ...] = ()
 
 
+BOOKMARK_SORT_ORDERS = {
+    "posted": "b.captured_at DESC, b.id DESC",
+    "confidence_desc": "confidence DESC, b.captured_at DESC, b.id DESC",
+    "confidence_asc": "confidence ASC, b.captured_at DESC, b.id DESC",
+}
+
+
+def _bookmark_filter_clauses(
+    category: str | None,
+    needs_review: bool | None,
+    q: str | None,
+    review_state,
+    include_inactive: bool,
+) -> tuple[list[str], list[str], list[Any]]:
+    params: list[Any] = []
+    where = ["b.is_deleted = 0"]
+    joins: list[str] = []
+    if not include_inactive:
+        where.append("b.is_active = 1")
+    if category:
+        where.append("c.category_slug = ?")
+        params.append(category)
+        joins.append("JOIN classifications c ON c.bookmark_id = b.id AND c.is_primary = 1")
+    if needs_review is not None:
+        where.append("b.needs_review = ?")
+        params.append(1 if needs_review else 0)
+    if review_state:
+        where.append("b.review_state = ?")
+        params.append(parse_review_state(review_state).value)
+    if q:
+        joins.append("JOIN bookmarks_fts ON bookmarks_fts.rowid = b.id")
+        match_query = _fts_match_query(q)
+        if match_query:
+            where.append("bookmarks_fts MATCH ?")
+            params.append(match_query)
+        else:
+            where.append("0")
+    return joins, where, params
+
 class Store:
     def __init__(self, path: Path = DEFAULT_DB, *, create: bool = False):
         self.path = Path(path)
@@ -712,6 +751,7 @@ class Store:
         )
         self._commit()
 
+
     def list_bookmarks(
         self,
         category: str | None = None,
@@ -721,31 +761,15 @@ class Store:
         limit: int | None = None,
         offset: int = 0,
         include_inactive: bool = False,
+        sort: str = "posted",
     ) -> list[dict[str, Any]]:
-        params: list[Any] = []
-        where = ["b.is_deleted = 0"]
-        joins: list[str] = []
-        if not include_inactive:
-            where.append("b.is_active = 1")
-
-        if category:
-            where.append("c.category_slug = ?")
-            params.append(category)
-            joins.append("JOIN classifications c ON c.bookmark_id = b.id AND c.is_primary = 1")
-        if needs_review is not None:
-            where.append("b.needs_review = ?")
-            params.append(1 if needs_review else 0)
-        if review_state:
-            where.append("b.review_state = ?")
-            params.append(parse_review_state(review_state).value)
-        if q:
-            joins.append("JOIN bookmarks_fts ON bookmarks_fts.rowid = b.id")
-            match_query = _fts_match_query(q)
-            if match_query:
-                where.append("bookmarks_fts MATCH ?")
-                params.append(match_query)
-            else:
-                where.append("0")
+        joins, where, params = _bookmark_filter_clauses(
+            category, needs_review, q, review_state, include_inactive
+        )
+        try:
+            order = BOOKMARK_SORT_ORDERS[sort]
+        except KeyError:
+            raise ValueError(f"Unknown bookmark sort: {sort!r}") from None
 
         sql = f"""SELECT DISTINCT b.*,
           IFNULL((
@@ -761,11 +785,29 @@ class Store:
           FROM bookmarks b {' '.join(joins)}"""
         if where:
             sql += " WHERE " + " AND ".join(where)
-        sql += " ORDER BY b.captured_at DESC, b.id DESC"
+        sql += f" ORDER BY {order}"
         if limit is not None:
             sql += " LIMIT ? OFFSET ?"
             params.extend([max(0, int(limit)), max(0, int(offset))])
         return [dict(row) for row in self.conn.execute(sql, params)]
+
+    def count_bookmarks(
+        self,
+        category: str | None = None,
+        needs_review: bool | None = None,
+        q: str | None = None,
+        review_state: ReviewState | str | None = None,
+        include_inactive: bool = False,
+    ) -> int:
+        """Filtered count using the same clauses as list_bookmarks."""
+        joins, where, params = _bookmark_filter_clauses(
+            category, needs_review, q, review_state, include_inactive
+        )
+        sql = f"""SELECT COUNT(DISTINCT b.id) FROM bookmarks b {' '.join(joins)}"""
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        row = self.conn.execute(sql, params).fetchone()
+        return int(row[0]) if row else 0
 
     def list_bookmarks_for_analysis(
         self,
@@ -883,6 +925,53 @@ class Store:
                 text = row["content_text"]
                 if text:
                     out[int(row["bookmark_id"])].append(text)
+        return out
+
+    def classifications_for_ids(self, bookmark_ids: list[int]) -> dict[int, list[dict[str, Any]]]:
+        """All classifications keyed by bookmark, preserving primary-first order."""
+        out: dict[int, list[dict[str, Any]]] = {int(i): [] for i in bookmark_ids}
+        for chunk in _chunks(bookmark_ids, 800):
+            placeholders = ",".join("?" * len(chunk))
+            rows = self.conn.execute(
+                f"""SELECT c.* FROM classifications c
+                    WHERE c.bookmark_id IN ({placeholders})
+                    ORDER BY c.is_primary DESC, c.confidence DESC""",
+                chunk,
+            )
+            for row in rows:
+                out[int(row["bookmark_id"])].append(dict(row))
+        return out
+
+    def entity_names_for_ids(self, bookmark_ids: list[int]) -> dict[int, list[str]]:
+        out: dict[int, list[str]] = {int(i): [] for i in bookmark_ids}
+        for chunk in _chunks(bookmark_ids, 800):
+            placeholders = ",".join("?" * len(chunk))
+            rows = self.conn.execute(
+                f"""SELECT be.bookmark_id, e.name FROM entities e
+                    JOIN bookmark_entities be ON be.entity_id = e.id
+                    WHERE be.bookmark_id IN ({placeholders})
+                    ORDER BY be.salience DESC""",
+                chunk,
+            )
+            for row in rows:
+                out[int(row["bookmark_id"])].append(row["name"])
+        return out
+
+    def links_for_ids(self, bookmark_ids: list[int]) -> dict[int, list[dict[str, str]]]:
+        out: dict[int, list[dict[str, str]]] = {int(i): [] for i in bookmark_ids}
+        for chunk in _chunks(bookmark_ids, 800):
+            placeholders = ",".join("?" * len(chunk))
+            rows = self.conn.execute(
+                f"""SELECT bl.bookmark_id, l.url, l.domain FROM links l
+                    JOIN bookmark_links bl ON bl.link_id = l.id
+                    WHERE bl.bookmark_id IN ({placeholders})
+                    ORDER BY l.id""",
+                chunk,
+            )
+            for row in rows:
+                out[int(row["bookmark_id"])].append(
+                    {"url": row["url"], "domain": row["domain"] or ""}
+                )
         return out
 
     def get_bookmark_classifications(self, bookmark_id: int) -> list[sqlite3.Row]:

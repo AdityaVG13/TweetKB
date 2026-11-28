@@ -73,7 +73,7 @@ src/tweetkb/
     spec.py            Spec Markdown adapter
     jsonl.py           JSON Lines adapter
     csv.py             CSV adapter
-  server.py            Review UI HTTP server (dynamic labels, category add/remove API)
+  server.py            Review UI HTTP server (paged/sortable bookmarks API, dynamic labels, category add/remove API)
   tui_app.py           Textual review/search UI (category meters, add/remove screen)
   review.py            ReviewState enum, queue invariant, state validation
   util.py              Shared utilities (incl. noise-link hosts, URL opener)
