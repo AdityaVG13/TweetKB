@@ -91,7 +91,14 @@ tweetkb collect --limit 100
 
 Browser-Harness keeps its managed Chrome profile under
 `~/.browser-harness/chrome-profiles/default`. Log in to X/Twitter once there and
-the session remains for later collection runs.
+the session remains for later collection runs. Set `BROWSER_HARNESS_PROFILE` to
+use a different managed profile directory. `tweetkb collect` verifies the
+profile exists before launching; a missing directory fails fast with the fix
+instead of timing out on CDP later.
+
+TweetKB needs browser-harness 0.1.0 or newer (`browser-harness --version`).
+`tweetkb doctor` prints the installed version and profile path; collection
+warns when the installed release predates the floor.
 
 If the managed Browser-Harness browser is not already running, `tweetkb collect`
 launches it before collection.

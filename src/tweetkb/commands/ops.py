@@ -104,8 +104,17 @@ def _cmd_doctor(store, db_path: Path) -> int:
 
     # Check browser harness
     import shutil
+
+    from ..collector import harness_stale, probe_harness_version
+
     if shutil.which("browser-harness"):
-        print("  browser-harness: found")
+        version = probe_harness_version("browser-harness")
+        detail = ".".join(map(str, version)) if version else "unknown version"
+        stale = " (stale; consider upgrading)" if harness_stale(version) else ""
+        print(f"  browser-harness: found ({detail}){stale}")
+        from ..chrome_debug import default_harness_profile
+
+        print(f"  harness profile: {default_harness_profile()}")
     else:
         print("  WARNING: browser-harness not on PATH (collection unavailable)")
 

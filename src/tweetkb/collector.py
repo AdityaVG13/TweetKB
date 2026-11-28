@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -19,6 +20,7 @@ from .chrome_debug import (
     DEFAULT_BROWSER_PROFILE,
     _apple_events_javascript_available,
     find_normal_chrome_cdp_ws,
+    resolve_harness_profile,
     start_normal_chrome_debug,
 )
 from .chrome_session import (
@@ -36,6 +38,35 @@ def _js_truth(value: Any) -> bool:
     if isinstance(value, bool):
         return value
     return str(value or "").strip().lower() in {"true", "1", "yes"}
+
+
+MIN_HARNESS_VERSION = (0, 1, 0)
+
+
+def probe_harness_version(executable: str = "browser-harness") -> tuple[int, ...] | None:
+    """Parse `browser-harness --version`; None when it cannot run or parse."""
+    try:
+        proc = subprocess.run(
+            [executable, "--version"],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", proc.stdout + proc.stderr)
+    if not match:
+        return None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def harness_stale(version: tuple[int, ...] | None) -> bool:
+    """True when a detected version predates the floor we collect against."""
+    return version is not None and tuple(version) < MIN_HARNESS_VERSION
 
 
 @dataclass
@@ -82,8 +113,19 @@ class BrowserHarnessCollector:
         if not shutil.which(self.executable):
             raise RuntimeError("browser-harness executable was not found on PATH")
 
+    def harness_version(self) -> tuple[int, ...] | None:
+        return probe_harness_version(self.executable)
+
     def ensure_managed_local_ready(self, url: str = BOOKMARKS_URL) -> None:
         self.ensure_available()
+        resolve_harness_profile()
+        version = self.harness_version()
+        if version is not None and harness_stale(version):
+            print(
+                f"browser-harness {'.'.join(map(str, version))} predates "
+                f"{'.'.join(map(str, MIN_HARNESS_VERSION))}; upgrade for current collect behavior.",
+                flush=True,
+            )
         proc = subprocess.run(
             [self.executable, "--launch-local", url],
             text=True,
@@ -277,64 +319,65 @@ class BrowserHarnessCollector:
         captured_at_base = datetime.now(timezone.utc)
         raw_items = payload.get("items")
         items = raw_items if isinstance(raw_items, list) else []
-        for index, item in enumerate(items):
-            if not isinstance(item, dict):
-                continue
-            item.setdefault("captured_at", (captured_at_base - timedelta(microseconds=index)).isoformat())
-            upserted = self.store.upsert_bookmark_with_status(item)
-            bookmark_id = upserted[0] if upserted else None
-            status_id = item.get("status_id") or extract_status_id(item.get("status_url"))
-            if status_id:
-                status_ids.append(status_id)
-            if bookmark_id:
-                saved += 1
-                if upserted and upserted[1]:
-                    changed += 1
-                else:
-                    unchanged += 1
-        seen_at = captured_at_base.isoformat()
-        seen_count = self.store.mark_seen(status_ids, seen_at)
-        at_bottom = _js_truth(payload.get("at_bottom", False))
-        stop_reason = str(payload.get("stop_reason") or "")
-        scan_complete = (
-            _js_truth(payload.get("scan_complete"))
-            and at_bottom
-            and stop_reason == "end_of_feed"
-        )
-        inactive = 0
-        reconciled = False
-        if reconcile and scan_complete and status_ids:
-            inactive = self.store.reconcile_active(status_ids, seen_at)
-            reconciled = True
-        elif reconcile:
+        with self.store.transaction():
+            for index, item in enumerate(items):
+                if not isinstance(item, dict):
+                    continue
+                item.setdefault("captured_at", (captured_at_base - timedelta(microseconds=index)).isoformat())
+                upserted = self.store.upsert_bookmark_with_status(item)
+                bookmark_id = upserted[0] if upserted else None
+                status_id = item.get("status_id") or extract_status_id(item.get("status_url"))
+                if status_id:
+                    status_ids.append(status_id)
+                if bookmark_id:
+                    saved += 1
+                    if upserted and upserted[1]:
+                        changed += 1
+                    else:
+                        unchanged += 1
+            seen_at = captured_at_base.isoformat()
+            seen_count = self.store.mark_seen(status_ids, seen_at)
+            at_bottom = _js_truth(payload.get("at_bottom", False))
+            stop_reason = str(payload.get("stop_reason") or "")
+            scan_complete = (
+                _js_truth(payload.get("scan_complete"))
+                and at_bottom
+                and stop_reason == "end_of_feed"
+            )
+            inactive = 0
+            reconciled = False
+            if reconcile and scan_complete and status_ids:
+                inactive = self.store.reconcile_active(status_ids, seen_at)
+                reconciled = True
+            elif reconcile:
+                self.store.log_event(
+                    "collect_reconcile_skipped",
+                    "Full bookmark scan did not finish; active rows were not retired",
+                    {
+                        "scan_complete": scan_complete,
+                        "at_bottom": at_bottom,
+                        "stop_reason": stop_reason,
+                        "seen": seen_count,
+                    },
+                )
             self.store.log_event(
-                "collect_reconcile_skipped",
-                "Full bookmark scan did not finish; active rows were not retired",
+                "collect",
+                f"Collected {saved} bookmarks",
                 {
-                    "scan_complete": scan_complete,
+                    "seen": len(status_ids),
+                    "changed": changed,
+                    "unchanged": unchanged,
+                    "batches": payload.get("batches", 0),
+                    "scroll_y": payload.get("scroll_y", 0),
+                    "page_height": payload.get("page_height", 0),
+                    "visible_articles": payload.get("visible_articles", 0),
                     "at_bottom": at_bottom,
                     "stop_reason": stop_reason,
-                    "seen": seen_count,
+                    "scan_complete": scan_complete,
+                    "reconciled": reconciled,
+                    "inactive": inactive,
                 },
             )
-        self.store.log_event(
-            "collect",
-            f"Collected {saved} bookmarks",
-            {
-                "seen": len(status_ids),
-                "changed": changed,
-                "unchanged": unchanged,
-                "batches": payload.get("batches", 0),
-                "scroll_y": payload.get("scroll_y", 0),
-                "page_height": payload.get("page_height", 0),
-                "visible_articles": payload.get("visible_articles", 0),
-                "at_bottom": at_bottom,
-                "stop_reason": stop_reason,
-                "scan_complete": scan_complete,
-                "reconciled": reconciled,
-                "inactive": inactive,
-            },
-        )
         return CollectResult(
             saved=saved,
             seen=len(status_ids),

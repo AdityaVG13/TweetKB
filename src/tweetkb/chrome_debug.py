@@ -23,6 +23,34 @@ DEFAULT_BROWSER_DEBUG_PORT = int(os.environ.get("TWEETKB_BROWSER_DEBUG_PORT", "9
 BROWSER_HARNESS_PROFILE = Path.home() / ".browser-harness/chrome-profiles/default"
 
 
+def default_harness_profile() -> Path:
+    """Where the managed harness Chrome profile lives.
+
+    A convention, not a link: `BROWSER_HARNESS_PROFILE` overrides it, so
+    custom installs move without code changes.
+    """
+    override = os.environ.get("BROWSER_HARNESS_PROFILE")
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".browser-harness/chrome-profiles/default"
+
+
+def resolve_harness_profile() -> Path:
+    """Return the managed profile dir, verifying it exists.
+
+    The harness is an external tool: resolve dynamically, then prove the
+    directory is really there instead of failing later with a CDP timeout.
+    """
+    profile = default_harness_profile()
+    if not profile.is_dir():
+        raise RuntimeError(
+            f"browser-harness profile not found: {profile}\n"
+            "Run `browser-harness --setup`, or point BROWSER_HARNESS_PROFILE "
+            "at the managed profile directory."
+        )
+    return profile
+
+
 def find_normal_chrome_cdp_ws(
     profile_root: Path = DEFAULT_BROWSER_PROFILE,
     debug_port: int = DEFAULT_BROWSER_DEBUG_PORT,
