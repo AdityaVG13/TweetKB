@@ -153,3 +153,32 @@ def test_migrate_adds_analysis_state(tmp_path: Path):
     tables = [r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
     assert "analysis_state" in tables
     conn.close()
+
+
+def test_migrate_heals_orphan_tables_missing_v6_columns(tmp_path: Path):
+    """Tables without migration history (or a dropped rule column) heal to v6."""
+    import sqlite3
+
+    from tweetkb.migrations import SCHEMA_V2
+
+    db_path = tmp_path / "orphan.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA_V2)
+    conn.execute(
+        "INSERT OR IGNORE INTO categories(slug, label) VALUES ('coding', 'Coding')"
+    )
+    # Simulate an orphaned pre-v6 shape: no history, no rule columns.
+    conn.execute("ALTER TABLE categories DROP COLUMN keywords_json")
+    conn.execute("ALTER TABLE categories DROP COLUMN domains_json")
+    conn.execute("ALTER TABLE categories DROP COLUMN is_custom")
+    conn.commit()
+
+    migrate(conn)
+    version = conn.execute("SELECT max(version) AS v FROM schema_migrations").fetchone()["v"]
+    assert version == 6
+    coding = conn.execute(
+        "SELECT keywords_json, domains_json FROM categories WHERE slug='coding'"
+    ).fetchone()
+    assert len(coding["keywords_json"]) > 10
+    conn.close()

@@ -442,7 +442,7 @@ def get_schema_version(conn: sqlite3.Connection) -> int:
     """Return current schema version, 0 if no migrations table."""
     try:
         row = conn.execute("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").fetchone()
-        return int(row["version"]) if row else 0
+        return int(row[0]) if row else 0
     except sqlite3.OperationalError:
         return 0
 
@@ -467,7 +467,7 @@ def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
 def _table_columns(conn: sqlite3.Connection, name: str) -> list[str]:
     if not _table_exists(conn, name):
         return []
-    return [r["name"] for r in conn.execute(f"PRAGMA table_info({name})").fetchall()]
+    return [r[1] for r in conn.execute(f"PRAGMA table_info({name})").fetchall()]
 
 
 def _drop_legacy_v1_objects(conn: sqlite3.Connection) -> None:
@@ -542,8 +542,8 @@ def migrate_to_v2(conn: sqlite3.Connection) -> None:
         row_dicts = [dict(r) for r in rows]
 
         # Get existing tags
-        existing_tags = {r["name"]: r["id"] for r in conn.execute("SELECT id, name FROM tags").fetchall()}
-        tag_names_by_id = {int(r["id"]): r["name"] for r in conn.execute("SELECT id, name FROM tags").fetchall()}
+        existing_tags = {r[1]: r[0] for r in conn.execute("SELECT id, name FROM tags").fetchall()}
+        tag_names_by_id = {int(r[0]): r[1] for r in conn.execute("SELECT id, name FROM tags").fetchall()}
         tag_ids_by_bookmark = {}
         if _table_exists(conn, "bookmark_tags"):
             for tag_row in conn.execute("SELECT bookmark_id, tag_id FROM bookmark_tags").fetchall():
@@ -740,6 +740,7 @@ def init_fresh(conn: sqlite3.Connection) -> None:
         "INSERT OR IGNORE INTO categories(slug, label, description, export_default, review_default) VALUES (?, ?, ?, ?, ?)",
         CATEGORY_SEED,
     )
+    _ensure_v6_columns(conn)
     _backfill_builtin_rules(conn)
     apply_migration(conn, SCHEMA_VERSION, "fresh init v6")
     conn.commit()
@@ -803,9 +804,8 @@ def _backfill_builtin_rules(conn: sqlite3.Connection) -> None:
         )
 
 
-def migrate_to_v6(conn: sqlite3.Connection) -> None:
-    """Store category matching rules so users can add their own categories."""
-    repair_v2(conn)
+def _ensure_v6_columns(conn: sqlite3.Connection) -> None:
+    """Add category rule columns when missing (fresh or orphaned tables)."""
     columns = set(_table_columns(conn, "categories"))
     if "keywords_json" not in columns:
         conn.execute("ALTER TABLE categories ADD COLUMN keywords_json TEXT NOT NULL DEFAULT '[]'")
@@ -813,6 +813,12 @@ def migrate_to_v6(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE categories ADD COLUMN domains_json TEXT NOT NULL DEFAULT '{}'")
     if "is_custom" not in columns:
         conn.execute("ALTER TABLE categories ADD COLUMN is_custom INTEGER NOT NULL DEFAULT 0")
+
+
+def migrate_to_v6(conn: sqlite3.Connection) -> None:
+    """Store category matching rules so users can add their own categories."""
+    repair_v2(conn)
+    _ensure_v6_columns(conn)
     _backfill_builtin_rules(conn)
     if get_schema_version(conn) < 6:
         apply_migration(conn, 6, "add category matching rules")
@@ -829,7 +835,7 @@ def migrate(conn: sqlite3.Connection) -> None:
         ).fetchone() is not None
         if has_bookmarks:
             # Check if it has the v1 schema (has 'category' column directly on bookmarks)
-            cols = [r["name"] for r in conn.execute("PRAGMA table_info(bookmarks)").fetchall()]
+            cols = [r[1] for r in conn.execute("PRAGMA table_info(bookmarks)").fetchall()]
             if "category" in cols:
                 # Legacy v1 schema
                 migrate_to_v2(conn)
