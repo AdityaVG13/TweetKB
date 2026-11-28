@@ -3,7 +3,6 @@
 ## Data Storage
 
 - **SQLite DB**: All bookmark text, metadata, and analysis stored locally in the user data directory (`$XDG_DATA_HOME/tweetkb/bookmarks.sqlite3`, or `data/bookmarks.sqlite3` in a checkout)
-- **Checkpoint**: Collection state beside the database (`checkpoint.json`)
 - **Export vault**: Markdown notes at user-specified path
 - **No cloud storage by default**: Core features stay on your machine. Optional cloud providers receive only the data you explicitly send.
 - **No bundled personal data**: The public repository ships only `data/.gitkeep`, not a bookmark database or exported vault

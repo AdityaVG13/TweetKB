@@ -2,8 +2,11 @@
 
 ## Schema Version
 
-Current: **version 5** (2026-11-22)
+Current: **version 6** (2026-11-28)
 Migration system tracks applied migrations in `schema_migrations` table.
+
+ID columns that name another table are logical references; the schema declares
+no `FOREIGN KEY` constraints.
 
 ## Core Tables
 
@@ -14,8 +17,8 @@ Primary tweet storage. One row per bookmarked tweet.
 |--------|------|-------|
 | id | INTEGER PRIMARY KEY | Auto-increment |
 | status_id | TEXT UNIQUE NOT NULL | Tweet ID, e.g. "1899012345678901234" |
-| status_url | TEXT NOT NULL | Normalized to https://x.com/handle/status/id |
-| author_id | INTEGER NULL | FK -> authors.id |
+| status_url | TEXT NOT NULL | Normalized to the `https://x.com/<handle>/status/<id>` form |
+| author_id | INTEGER NULL | references authors.id |
 | author_name | TEXT | Display name |
 | author_handle | TEXT | @handle without @ |
 | tweet_text | TEXT NOT NULL DEFAULT '' | Cleaned tweet content |
@@ -25,7 +28,7 @@ Primary tweet storage. One row per bookmarked tweet.
 | updated_at | TEXT NOT NULL | Last modification |
 | content_hash | TEXT NOT NULL | SHA-256 of content for change detection |
 | collection_source | TEXT NOT NULL DEFAULT 'browser' | 'browser', 'api', 'rss' |
-| collection_run_id | TEXT | FK -> collection_runs.id |
+| collection_run_id | TEXT | references collection_runs.id |
 | is_archived | INTEGER NOT NULL DEFAULT 0 | Soft-hide flag; row retained |
 | is_deleted | INTEGER NOT NULL DEFAULT 0 | Tombstone flag; row and history retained |
 | is_exportable | INTEGER NOT NULL DEFAULT 1 | Include in exports |
@@ -37,10 +40,9 @@ Primary tweet storage. One row per bookmarked tweet.
 | summary | TEXT NOT NULL DEFAULT '' | Auto-generated summary |
 | why_it_matters | TEXT NOT NULL DEFAULT '' | Auto-generated rationale |
 
-**Indexes:**
+#### Indexes
 - `idx_bookmarks_status_id` on `status_id`
 - `idx_bookmarks_author_handle` on `author_handle`
-- `idx_bookmarks_category_slug` on `category_slug` (legacy, deprecated)
 - `idx_bookmarks_review_state` on `review_state`
 - `idx_bookmarks_reviewable` on `(is_exportable, needs_review, is_deleted)`
 - `idx_bookmarks_captured` on `captured_at DESC`
@@ -78,8 +80,8 @@ Many-to-many join between bookmarks and links.
 
 | Column | Type | Notes |
 |--------|------|-------|
-| bookmark_id | INTEGER NOT NULL | FK -> bookmarks.id |
-| link_id | INTEGER NOT NULL | FK -> links.id |
+| bookmark_id | INTEGER NOT NULL | references bookmarks.id |
+| link_id | INTEGER NOT NULL | references links.id |
 | role | TEXT NOT NULL DEFAULT 'mentioned' | 'mentioned', 'embedded', 'quoted' |
 | PRIMARY KEY | (bookmark_id, link_id) | |
 
@@ -94,9 +96,18 @@ Taxonomy categories.
 | description | TEXT | |
 | export_default | INTEGER NOT NULL DEFAULT 1 | Include in exports by default |
 | review_default | INTEGER NOT NULL DEFAULT 0 | Needs review by default |
+| keywords_json | TEXT NOT NULL DEFAULT '[]' | Match terms for this category |
+| domains_json | TEXT NOT NULL DEFAULT '{}' | Domain boosts, e.g. `{"gardenweb.com": 4.0}` |
+| is_custom | INTEGER NOT NULL DEFAULT 0 | 1 for user-added categories |
 
-**Primary Categories (seed data):**
-- ai-agents, coding, models, evals, tools, design, infra, papers, prompts, workflows, product-ideas, business, security, data, robotics, voice-audio, vision, browser-automation, local-first, open-source, misc
+Twenty-one built-in categories seed every database (`is_custom = 0`).
+`tweetkb category add` appends user rows (`is_custom = 1`); built-ins cannot be
+removed or redefined. Keywords match exactly, overlap multi-word phrases, or
+catch near misspellings; domain boosts add score when a bookmark links that
+domain. Anything with no match lands in `misc`.
+
+#### Seed slugs
+ai-agents, coding, models, evals, tools, design, infra, papers, prompts, workflows, product-ideas, business, security, data, robotics, voice-audio, vision, browser-automation, local-first, open-source, misc
 
 ### classifications
 Multi-label classification results per bookmark.
@@ -104,15 +115,15 @@ Multi-label classification results per bookmark.
 | Column | Type | Notes |
 |--------|------|-------|
 | id | INTEGER PRIMARY KEY | |
-| bookmark_id | INTEGER NOT NULL | FK -> bookmarks.id |
-| category_slug | TEXT NOT NULL | FK -> categories.slug |
+| bookmark_id | INTEGER NOT NULL | references bookmarks.id |
+| category_slug | TEXT NOT NULL | references categories.slug (no enforced key) |
 | confidence | REAL NOT NULL | 0.0 - 1.0 |
-| method | TEXT NOT NULL | 'keyword', 'url-rule', 'llm', 'heuristic' |
+| method | TEXT NOT NULL | `'keyword+url'` for new rows; `'keyword'` for rows migrated from v1 |
 | rationale | TEXT | Why this category was assigned |
 | is_primary | INTEGER NOT NULL DEFAULT 0 | Primary category flag |
 | created_at | TEXT NOT NULL | |
 
-**Indexes:**
+#### Indexes
 - `idx_classifications_bookmark` on `bookmark_id`
 - `idx_classifications_category` on `category_slug`
 - `UNIQUE(bookmark_id, category_slug)`
@@ -134,8 +145,8 @@ Many-to-many join.
 
 | Column | Type | Notes |
 |--------|------|-------|
-| bookmark_id | INTEGER NOT NULL | FK -> bookmarks.id |
-| entity_id | INTEGER NOT NULL | FK -> entities.id |
+| bookmark_id | INTEGER NOT NULL | references bookmarks.id |
+| entity_id | INTEGER NOT NULL | references entities.id |
 | salience | REAL NOT NULL DEFAULT 0.5 | 0.0 - 1.0 |
 | evidence | TEXT | Text snippet showing entity |
 | PRIMARY KEY | (bookmark_id, entity_id) | |
@@ -153,8 +164,8 @@ Many-to-many join.
 
 | Column | Type | Notes |
 |--------|------|-------|
-| bookmark_id | INTEGER NOT NULL | FK -> bookmarks.id |
-| tag_id | INTEGER NOT NULL | FK -> tags.id |
+| bookmark_id | INTEGER NOT NULL | references bookmarks.id |
+| tag_id | INTEGER NOT NULL | references tags.id |
 | PRIMARY KEY | (bookmark_id, tag_id) | |
 
 ### embeddings
@@ -163,7 +174,7 @@ Bookmark embedding vectors.
 | Column | Type | Notes |
 |--------|------|-------|
 | id | INTEGER PRIMARY KEY | |
-| bookmark_id | INTEGER NOT NULL | FK -> bookmarks.id |
+| bookmark_id | INTEGER NOT NULL | references bookmarks.id |
 | provider | TEXT NOT NULL | 'local-hash', 'ollama', 'openai' |
 | model | TEXT NOT NULL | e.g. "nomic-embed-text" |
 | dims | INTEGER NOT NULL | Vector dimensionality |
@@ -178,7 +189,7 @@ Per-stage analysis hashes used for changed-only skips.
 | Column | Type | Notes |
 |--------|------|-------|
 | id | INTEGER PRIMARY KEY | |
-| bookmark_id | INTEGER NOT NULL | FK -> bookmarks.id |
+| bookmark_id | INTEGER NOT NULL | references bookmarks.id |
 | stage | TEXT NOT NULL | classify, entities, embed |
 | provider | TEXT NOT NULL DEFAULT '' | Provider for provider-specific stages |
 | content_hash | TEXT NOT NULL | Hash of text/enrichments analyzed for this stage |
@@ -192,7 +203,7 @@ and image analysis.
 | Column | Type | Notes |
 |--------|------|-------|
 | id | INTEGER PRIMARY KEY | |
-| bookmark_id | INTEGER NOT NULL | FK -> bookmarks.id |
+| bookmark_id | INTEGER NOT NULL | references bookmarks.id |
 | source_url | TEXT NOT NULL | Status, article, linked page, conversation fragment, or image URL |
 | source_type | TEXT NOT NULL | x-status, x-article, x-conversation, linked-page, image-analysis |
 | title | TEXT NOT NULL DEFAULT '' | Captured page/title/source label |
@@ -220,8 +231,8 @@ Bookmark-cluster membership.
 
 | Column | Type | Notes |
 |--------|------|-------|
-| cluster_id | INTEGER NOT NULL | FK -> clusters.id |
-| bookmark_id | INTEGER NOT NULL | FK -> bookmarks.id |
+| cluster_id | INTEGER NOT NULL | references clusters.id |
+| bookmark_id | INTEGER NOT NULL | references bookmarks.id |
 | score | REAL NOT NULL | Similarity/probability score |
 | PRIMARY KEY | (cluster_id, bookmark_id) | |
 
@@ -238,7 +249,7 @@ Generated project candidates.
 | audience | TEXT | Target user |
 | why_now | TEXT | Why this is relevant now |
 | implementation_notes | TEXT | Build path |
-| source_cluster_id | INTEGER | FK -> clusters.id |
+| source_cluster_id | INTEGER | references clusters.id |
 | confidence | REAL NOT NULL | 0.0 - 1.0 |
 | status | TEXT NOT NULL DEFAULT 'candidate' | candidate, in-progress, shipped, dismissed |
 | created_at | TEXT NOT NULL | |
@@ -249,8 +260,8 @@ Evidence bookmarks for projects.
 
 | Column | Type | Notes |
 |--------|------|-------|
-| project_id | INTEGER NOT NULL | FK -> project_ideas.id |
-| bookmark_id | INTEGER NOT NULL | FK -> bookmarks.id |
+| project_id | INTEGER NOT NULL | references project_ideas.id |
+| bookmark_id | INTEGER NOT NULL | references bookmarks.id |
 | role | TEXT NOT NULL DEFAULT 'evidence' | 'evidence', 'reference', 'inspiration' |
 | PRIMARY KEY | (project_id, bookmark_id) | |
 
@@ -277,7 +288,7 @@ Export execution log.
 | Column | Type | Notes |
 |--------|------|-------|
 | id | INTEGER PRIMARY KEY | |
-| profile_id | INTEGER | FK -> export_profiles.id |
+| profile_id | INTEGER | references export_profiles.id |
 | adapter | TEXT NOT NULL | |
 | output_path | TEXT NOT NULL | |
 | exported_count | INTEGER NOT NULL | |
@@ -325,9 +336,9 @@ Triggers keep it in sync with bookmarks INSERT/UPDATE/DELETE.
 
 Search uses this table for BM25 ranking only. The filter is an exact token-boundary scan over tweet text, raw capture, author, enrichment, and outbound links; FTS tokenization is not used as the filter because punctuation-bearing tokens disagree (`c++`, `3.14`).
 
-## Legacy Columns (v1 schema, read-only migration)
+## Legacy v1 Columns, Read Only
 
-The original schema had single-category `bookmarks.category` and JSON columns for enrichment. The migration system copies this data into the new normalized tables on upgrade.
+The original schema had a single `bookmarks.category` value and JSON columns for enrichment. The migration system copies this data into the new normalized tables on upgrade.
 
 | Old Column | Migration |
 |------------|-----------|

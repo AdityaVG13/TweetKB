@@ -72,6 +72,7 @@ uv run ruff check .
 | Search the local archive | `tweetkb search "query"` |
 | Instrument TUI | `tweetkb tui` |
 | Classify and analyze selected slices | `tweetkb analyze --stage all` |
+| Name your own categories | `tweetkb category add gardening --keywords "garden,plants,soil"` |
 | Capture bookmark text, links, and thread context | `tweetkb enrich --apple-events` |
 | Export an interactive analysis bundle | `tweetkb analyze-export --adapter spec --vault ./exports/spec` |
 | Review or exclude low-confidence items | `tweetkb review list` or `tweetkb serve` |
@@ -135,7 +136,7 @@ cp tweetkb.example.toml tweetkb.toml
 tweetkb tui
 ```
 
-Search, pick a hit, see the tweet and its related bookmarks (same URL, domain, or author). `g` switches related view (list / mermaid / map). The numbered wizard is `tweetkb wizard`. Bare `tweetkb` prints usage and exits — it does not open a menu.
+Search, pick a hit, see the tweet and its related bookmarks (same URL, domain, or author). `g` switches related view (list / mermaid / map). `c` manages categories. The numbered wizard is `tweetkb wizard`. Bare `tweetkb` prints usage and exits. It does not open a menu.
 
 ## Common workflow
 
@@ -220,6 +221,23 @@ tweetkb analyze --stage embed --exclude-category misc --needs-review
 tweetkb analyze --stage all --reviewed
 tweetkb analyze-export --stage all --adapter spec --vault ./exports/spec
 ```
+
+## Custom categories
+
+TweetKB ships with 21 built-in categories. Add your own when your bookmarks
+cover other interests:
+
+```bash
+tweetkb category list
+tweetkb category add gardening --label Gardening --keywords "garden,plants,soil" --domains "gardenweb.com=4"
+tweetkb category remove gardening
+```
+
+Rules live in the database: keywords match exactly, overlap multi-word phrases,
+or catch near misspellings, and domain boosts favor your sites. Anything with
+no match lands in `misc`. Adding a category re-runs classification from the CLI
+and the TUI automatically; the review UI applies new rules on the next
+`tweetkb analyze --no-changed-only`. Built-ins cannot be removed or redefined.
 
 ![TweetKB progress output](docs/assets/tweetkb-progress.png)
 
@@ -322,7 +340,7 @@ tweetkb atlas
 tweetkb tui
 ```
 
-`related` lists bookmarks that share an exact URL, a domain, or an author. Category overlap is opt-in (`--kinds cat`). These are facts in SQLite, not embedding similarity. `map --from HANDLE` is ASCII geography for one author. `atlas` writes a static local HTML map (`exports/atlas.html`) — packed categories, no force-directed layout, no server.
+`related` lists bookmarks that share an exact URL, a domain, or an author. Category overlap is opt-in (`--kinds cat`). These are facts in SQLite, not embedding similarity. `map --from HANDLE` is ASCII geography for one author. `atlas` writes a static local HTML map (`exports/atlas.html`). It packs categories with no force-directed layout and no server.
 
 Search uses exact token matching over tweet text, raw capture, author handle, enrichment text, and outbound links; SQLite FTS5 supplies the BM25 ranking signal. Matching is kept separate from ranking because FTS tokenization disagrees with punctuation-bearing tokens such as `c++` and `3.14`. Tokens are AND by default; `--any` matches any token. `from:handle` / `--from` filters author. `cat:slug` / `--category` filters the primary classification. `link:host` / `--domain` filters outbound URLs. `saved:7d` / `--saved-after` filters bookmark time (`captured_at`), not tweet age. `--sort rank|saved|posted`. `--json` reports `count` (all matches), `returned` (the page), each hit's `matched_fields`, `snippet_field`, `is_active`, and `last_seen_at`, and optional `--facets` counts; `--limit` changes only the page. `list` reuses these filters and adds row/CSV/Markdown output, `--has-link`, `--no-tweet-body`, `--links both|tweet|outbound`, and `--provenance` (`membership`, `last_seen_at`). `search`, `list`, and `digest` default to rows present in the latest completed scan; `stats` reports both total and active. `search --include-inactive`, `list --include-inactive`, and `digest --include-inactive` open the preserved archive. Empty results exit 0. An empty query exits 2. Database-reading commands fail if the database does not exist yet; `init` and `migrate` create or upgrade it.
 
@@ -433,4 +451,9 @@ uv build
 - [Privacy](docs/PRIVACY.md)
 - [Release](docs/RELEASE.md)
 - [Terminal demo](docs/TERMINAL_DEMO.md)
+- [Changelog](CHANGELOG.md)
+- [Contributing](CONTRIBUTING.md)
+- [Release notes v0.5.0](docs/RELEASE_NOTES_v0.5.0.md)
+- [Release notes v0.4.0](docs/RELEASE_NOTES_v0.4.0.md)
+- [Release notes v0.3.0](docs/RELEASE_NOTES_v0.3.0.md)
 - [Security](SECURITY.md)

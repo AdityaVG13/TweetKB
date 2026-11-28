@@ -11,7 +11,7 @@ tweetkb exports bookmarks to multiple knowledge tools. Exports are adapters that
 Exports bookmark notes with YAML frontmatter and Markdown body.
 
 **Output structure:**
-```
+```text
 vault/
   Bookmarks/
     {status_id}-{slug}.md     # One note per bookmark
@@ -71,7 +71,7 @@ Original tweet content...
 Logseq reads Markdown with property syntax. No app-specific link syntax.
 
 **Output structure:**
-```
+```text
 vault/
   pages/
     {status_id}-{slug}.md
@@ -114,7 +114,7 @@ Auto-generated summary...
 Plain Markdown with standard YAML frontmatter. Avoids Obsidian/Logseq specific syntax.
 
 **Output structure:**
-```
+```text
 output/
   bookmarks/
     {status_id}-{slug}.md
@@ -139,7 +139,7 @@ One JSON object per line. Good for data pipelines, spreadsheets via CSV conversi
 Flattened table suitable for spreadsheets.
 
 **Columns:**
-```
+```text
 status_id,status_url,author_handle,author_name,tweet_text,summary,primary_category,confidence,review_state,categories,entities,links,captured_at
 ```
 
@@ -174,7 +174,7 @@ tweetkb list --link-kind paper --links outbound --title \
 
 **Default columns (one row per tweet):**
 
-```
+```text
 status_id,tweet_url,author,posted_at,saved_at,category,tweet_body,outbound_url,outbound_domain,link_kind
 ```
 

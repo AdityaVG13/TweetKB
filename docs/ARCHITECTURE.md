@@ -14,7 +14,7 @@ tweetkb is a local-first X/Twitter bookmark knowledge base. It collects bookmark
 
 ## System Diagram
 
-```
+```text
 Collectors (Browser-Harness, Apple Events)
          |
          v
@@ -36,33 +36,47 @@ Collectors (Browser-Harness, Apple Events)
 
 ## Module Map
 
-```
+```text
 src/tweetkb/
   __init__.py          Package init, version
-  cli.py               CLI entrypoint, argument parsing
+  cli.py               CLI entrypoint and dispatch; wizard lives in wizard.py
+  wizard.py            Numbered interactive menu (takes the runner, owns no dispatch)
+  commands/
+    __init__.py        Command-group package marker
+    _common.py         Shared parsing/analysis/collector plumbing
+    read.py            stats, digest, next, related, map, atlas, search, list
+    curate.py          review, unbookmark, repair-links
+    analyze.py         analyze, classify, entities, embed, cluster, projects, graph
+    categories.py      category list/add/remove, auto re-classification
+    export_cmd.py      export, analyze-export, media-export
+    collect.py         collect, enrich, login, chrome-debug
+    ops.py             init, migrate, doctor, compact, benchmark, serve, release-audit
   config.py            Config file loading, env var resolution
-  db.py                SQLite Store, connection management
+  db.py                SQLite Store, connection management (transactions nest: only the outermost block commits)
   migrations.py        Schema migration framework
-  models.py            Dataclasses for all entities
-  collector.py         Browser-Harness and Apple Events collectors
+  collector.py         Collection orchestration (BrowserHarnessCollector)
+  browser_js.py          JavaScript payloads injected into Chrome (pure builders)
+  chrome_debug.py      Normal-Chrome debug lifecycle: ports, CDP endpoints, launch
   analyzer.py          Pipeline orchestrator
-  classifier.py         Multi-label taxonomy classifier
+  classifier.py        Multi-label classifier: database rules, token-overlap + near-miss fuzzy, domain boosts
   entities.py          Entity extraction from text/links/domains
   embeddings.py        Embedding provider abstraction
   graph.py             Graph builder, edge creation
   clusters.py          Cluster generation from bookmarks
   projects.py          Project idea mining from clusters
-  exporter.py          Legacy single-exporter (deprecated)
   exporters/
     __init__.py        Adapter registry
+    _common.py         Shared row gates (deleted rows never reach adapters)
     obsidian.py        Obsidian Markdown adapter
     logseq.py          Logseq Markdown adapter
     markdown.py        Generic Markdown adapter
+    spec.py            Spec Markdown adapter
     jsonl.py           JSON Lines adapter
     csv.py             CSV adapter
-  server.py            Review UI HTTP server
-  review.py            Review state machine, actions
-  util.py              Shared utilities
+  server.py            Review UI HTTP server (dynamic labels, category add/remove API)
+  tui_app.py           Textual review/search UI (category meters, add/remove screen)
+  review.py            ReviewState enum, queue invariant, state validation
+  util.py              Shared utilities (incl. noise-link hosts, URL opener)
   search.py            exact-token search, FTS5 ranking, snippets, facets
 ```
 
@@ -77,8 +91,8 @@ src/tweetkb/
 
 ### Analysis
 1. `tweetkb analyze` runs pipeline stages
-2. Each stage is idempotent, skips unchanged rows via `content_hash`
-3. Classification: multi-label keyword + URL rules
+2. Each stage is idempotent, skips unchanged rows via per-stage analysis state keyed on text+links
+3. Classification: multi-label matching from database rules (exact phrases, token overlap, near-miss fuzzy) plus domain boosts; `misc` fallback
 4. Entities: regex + known terms + URL patterns
 5. Embeddings: local hash vector (optional Ollama/OpenAI)
 6. Clustering: category + entity overlap grouping
