@@ -1,10 +1,11 @@
 """Collection commands: collect, enrich, login, chrome-debug."""
 from __future__ import annotations
 
+import argparse
 import sys
 
 from ..config import load_config
-from ._common import _make_collector, _print_progress
+from ._common import _make_collector, _print_analysis_result, _print_progress, _run_analysis
 
 
 def register_collect(sub) -> None:
@@ -49,6 +50,19 @@ def register_collect(sub) -> None:
         "--reconcile",
         action="store_true",
         help="After a completed --all --no-stop-at-existing scan, mark live rows not seen in that scan inactive.",
+    )
+    collect.add_argument(
+        "--analyze",
+        dest="analyze",
+        action="store_true",
+        default=True,
+        help="Run analysis on new rows after collecting (default on).",
+    )
+    collect.add_argument(
+        "--no-analyze",
+        dest="analyze",
+        action="store_false",
+        help="Collect only; skip the analysis pass.",
     )
 
 
@@ -205,6 +219,22 @@ def run(args, store, db_path) -> int:
                     f"at_bottom={'yes' if result.at_bottom else 'no'} stop={result.stop_reason or 'unknown'}",
                     file=sys.stderr,
                 )
+        if getattr(args, "analyze", True) and (result.saved or result.changed):
+            _print_analysis_result(
+                _run_analysis(
+                    argparse.Namespace(
+                        stage="all",
+                        provider="local-hash",
+                        changed_only=True,
+                        include_category="",
+                        exclude_category="",
+                        needs_review=None,
+                        review_state=None,
+                        limit=None,
+                    ),
+                    store,
+                )
+            )
         return 0
 
     if args.cmd == "enrich":
