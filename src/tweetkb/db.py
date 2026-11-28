@@ -7,11 +7,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 from .migrations import migrate
 from .normalize import normalize_collected_item
+from .review import ReviewState, parse_review_state, state_is_queued
 from .util import (
+    NOISE_LINK_HOSTS,
     ensure_dir,
     extract_status_id,
     normalize_link_url,
@@ -66,10 +68,14 @@ class Store:
 
     @contextmanager
     def transaction(self):
+        # Only the outermost block commits: an inner exit must never make
+        # partial work durable, or an outer rollback cannot undo it.
+        outermost = self._defer_commit == 0
         self._defer_commit += 1
         try:
             yield
-            self.conn.commit()
+            if outermost:
+                self.conn.commit()
         except Exception:
             self.conn.rollback()
             raise
@@ -78,6 +84,159 @@ class Store:
 
     def close(self) -> None:
         self.conn.close()
+
+    def select(self, sql: str, params: Sequence[object] = ()) -> list[sqlite3.Row]:
+        """Run a read query. All non-Store reads go through here; nobody reaches past Store."""
+        return list(self.conn.execute(sql, params))
+
+    def scalar(self, sql: str, params: Sequence[object] = ()):
+        """First column of the first row, or None."""
+        row = self.conn.execute(sql, params).fetchone()
+        return row[0] if row else None
+
+    def embedding_current(self, bookmark_id: int, provider: str, analysis_hash: str) -> bool:
+        row = self.conn.execute(
+            "SELECT content_hash FROM embeddings WHERE bookmark_id = ? AND provider = ? ORDER BY updated_at DESC LIMIT 1",
+            (bookmark_id, provider),
+        ).fetchone()
+        return bool(row and row["content_hash"] == analysis_hash)
+
+    def known_status_ids(self) -> set[str]:
+        try:
+            rows = self.conn.execute(
+                "SELECT status_id FROM bookmarks WHERE is_deleted = 0 AND is_active = 1"
+            ).fetchall()
+        except Exception:
+            return set()
+        return {str(row["status_id"]) for row in rows if row["status_id"]}
+
+    def clear_heuristic_cluster_memberships(self) -> None:
+        self.conn.execute(
+            "DELETE FROM cluster_members WHERE cluster_id IN (SELECT id FROM clusters WHERE method = 'heuristic')"
+        )
+
+    def upsert_cluster(self, slug: str, label: str, summary: str, method: str, now: str) -> int:
+        existing = self.conn.execute("SELECT id FROM clusters WHERE slug = ?", (slug,)).fetchone()
+        if existing:
+            self.conn.execute(
+                "UPDATE clusters SET label=?, summary=?, updated_at=? WHERE id=?",
+                (label, summary, now, int(existing["id"])),
+            )
+            self._commit()
+            return int(existing["id"])
+        self.conn.execute(
+            "INSERT INTO clusters(slug, label, summary, method, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (slug, label, summary, method, now, now),
+        )
+        self._commit()
+        return int(self.conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+
+    def add_cluster_member(self, cluster_id: int, bookmark_id: int, score: float) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO cluster_members(cluster_id, bookmark_id, score) VALUES (?, ?, ?)",
+            (cluster_id, bookmark_id, score),
+        )
+        self._commit()
+
+    def find_project_id_by_cluster(self, cluster_id: int) -> int | None:
+        row = self.conn.execute(
+            "SELECT id FROM project_ideas WHERE source_cluster_id = ? ORDER BY id LIMIT 1",
+            (cluster_id,),
+        ).fetchone()
+        return int(row["id"]) if row else None
+
+    def update_project_idea(
+        self,
+        project_id: int,
+        title: str,
+        one_liner: str,
+        problem: str,
+        audience: str,
+        why_now: str,
+        impl_notes: str,
+        confidence: float,
+        now: str,
+    ) -> None:
+        self.conn.execute(
+            """UPDATE project_ideas SET title=?, one_liner=?, problem=?, audience=?,
+               why_now=?, implementation_notes=?, confidence=?, updated_at=? WHERE id=?""",
+            (title, one_liner, problem, audience, why_now, impl_notes, confidence, now, project_id),
+        )
+
+    def insert_project_idea(
+        self,
+        slug: str,
+        title: str,
+        one_liner: str,
+        problem: str,
+        audience: str,
+        why_now: str,
+        impl_notes: str,
+        cluster_id: int,
+        confidence: float,
+        now: str,
+    ) -> int:
+        self.conn.execute(
+            """INSERT INTO project_ideas
+               (slug, title, one_liner, problem, audience, why_now,
+                implementation_notes, source_cluster_id, confidence,
+                status, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (slug, title, one_liner, problem, audience, why_now,
+             impl_notes, cluster_id, confidence, "candidate", now, now),
+        )
+        self._commit()
+        return int(self.conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+
+    def project_slug_exists(self, slug: str) -> bool:
+        return (
+            self.conn.execute("SELECT 1 FROM project_ideas WHERE slug = ?", (slug,)).fetchone()
+            is not None
+        )
+
+    def add_project_source(self, project_id: int, bookmark_id: int, role: str = "evidence") -> bool:
+        existing = self.conn.execute(
+            "SELECT 1 FROM project_sources WHERE project_id = ? AND bookmark_id = ?",
+            (project_id, bookmark_id),
+        ).fetchone()
+        if existing:
+            return False
+        self.conn.execute(
+            "INSERT INTO project_sources(project_id, bookmark_id, role) VALUES (?, ?, ?)",
+            (project_id, bookmark_id, role),
+        )
+        return True
+
+    def prune_orphan_project_evidence(self) -> None:
+        self.conn.execute(
+            """
+            DELETE FROM project_sources
+            WHERE project_sources.role = 'evidence'
+            AND EXISTS (
+              SELECT 1 FROM project_ideas p
+              WHERE p.id = project_sources.project_id AND p.source_cluster_id IS NOT NULL
+            )
+            AND NOT EXISTS (
+              SELECT 1
+              FROM project_ideas p
+              JOIN cluster_members cm ON cm.cluster_id = p.source_cluster_id
+              WHERE p.id = project_sources.project_id
+                AND cm.bookmark_id = project_sources.bookmark_id
+            )
+            """
+        )
+        self._commit()
+
+    def set_review_fields(self, bookmark_id: int, needs_review: bool, review_note: str) -> None:
+        if needs_review:
+            current = self.conn.execute("SELECT review_state FROM bookmarks WHERE id = ?", (bookmark_id,)).fetchone()
+            if current is not None and not state_is_queued(current["review_state"] or "new"):
+                needs_review = False
+        self.conn.execute(
+            "UPDATE bookmarks SET needs_review=?, review_note=?, updated_at=datetime('now') WHERE id=?",
+            (1 if needs_review else 0, review_note, bookmark_id),
+        )
+        self._commit()
 
     def init(self) -> None:
         migrate(self.conn)
@@ -531,6 +690,10 @@ class Store:
         needs_review: bool = True,
         review_note: str = "",
     ) -> None:
+        if needs_review:
+            current = self.conn.execute("SELECT review_state FROM bookmarks WHERE id = ?", (bookmark_id,)).fetchone()
+            if current is not None and not state_is_queued(current["review_state"] or "new"):
+                needs_review = False
         self.conn.execute(
             """UPDATE bookmarks SET
                summary=?,
@@ -554,7 +717,7 @@ class Store:
         category: str | None = None,
         needs_review: bool | None = None,
         q: str | None = None,
-        review_state: str | None = None,
+        review_state: ReviewState | str | None = None,
         limit: int | None = None,
         offset: int = 0,
         include_inactive: bool = False,
@@ -574,7 +737,7 @@ class Store:
             params.append(1 if needs_review else 0)
         if review_state:
             where.append("b.review_state = ?")
-            params.append(review_state)
+            params.append(parse_review_state(review_state).value)
         if q:
             joins.append("JOIN bookmarks_fts ON bookmarks_fts.rowid = b.id")
             match_query = _fts_match_query(q)
@@ -645,7 +808,7 @@ class Store:
             params.append(1 if needs_review else 0)
         if review_state:
             where.append("b.review_state = ?")
-            params.append(review_state)
+            params.append(parse_review_state(review_state).value)
 
         sql = f"SELECT DISTINCT b.* FROM bookmarks b {' '.join(joins)}"
         sql += " WHERE " + " AND ".join(where)
@@ -876,8 +1039,6 @@ class Store:
         )
 
     def get_top_domains(self, limit: int = 20, *, active_only: bool = True) -> list[sqlite3.Row]:
-        from .search import NOISE_LINK_HOSTS
-
         noise = sorted(NOISE_LINK_HOSTS)
         active = " AND b.is_active = 1" if active_only else ""
         return list(
@@ -963,19 +1124,27 @@ class Store:
         }
 
     def review_bookmark(
-        self, bookmark_id: int, state: str, note: str = "", exportable: bool | None = None
+        self, bookmark_id: int, state: ReviewState | str, note: str = "", exportable: bool | None = None
     ) -> None:
+        target = parse_review_state(state)
         self.conn.execute(
-            "UPDATE bookmarks SET review_state = ?, review_note = ?, needs_review = 0, "
+            "UPDATE bookmarks SET review_state = ?, review_note = ?, needs_review = ?, "
             "is_exportable = COALESCE(?, is_exportable), updated_at = datetime('now') WHERE id = ?",
-            (state, note, None if exportable is None else (1 if exportable else 0), bookmark_id),
+            (
+                target.value,
+                note,
+                1 if state_is_queued(target) else 0,
+                None if exportable is None else (1 if exportable else 0),
+                bookmark_id,
+            ),
         )
         self._commit()
 
-    def set_review_state(self, bookmark_id: int, state: str) -> None:
+    def set_review_state(self, bookmark_id: int, state: ReviewState | str) -> None:
+        target = parse_review_state(state)
         self.conn.execute(
-            "UPDATE bookmarks SET review_state = ?, needs_review = 0, updated_at = datetime('now') WHERE id = ?",
-            (state, bookmark_id),
+            "UPDATE bookmarks SET review_state = ?, needs_review = ?, updated_at = datetime('now') WHERE id = ?",
+            (target.value, 1 if state_is_queued(target) else 0, bookmark_id),
         )
         self._commit()
 

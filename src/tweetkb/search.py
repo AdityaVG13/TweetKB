@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
+from .util import NOISE_LINK_HOSTS
+
 TOKEN_RE = re.compile(r"#?[A-Za-z0-9_+\-./]+(?:#[A-Za-z0-9_+\-./]*)*")
 
 
@@ -21,16 +23,6 @@ FROM_RE = re.compile(r"(?i)\bfrom:@?([A-Za-z0-9_]{1,32})")
 CAT_RE = re.compile(r"(?i)\b(?:cat|category):([A-Za-z0-9_-]+)")
 LINK_RE = re.compile(r"(?i)\blink:([^\s]+)")
 SAVED_RE = re.compile(r"(?i)\bsaved:(\d+)([dw])\b")
-NOISE_LINK_HOSTS = {
-    "x.com",
-    "www.x.com",
-    "twitter.com",
-    "www.twitter.com",
-    "t.co",
-    "pic.twitter.com",
-    "mobile.twitter.com",
-    "help.x.com",
-}
 
 
 @dataclass(frozen=True)
@@ -168,6 +160,10 @@ def search_bookmarks_meta(
     if active_only:
         where.append("b.is_active = 1")
     params: list[object] = []
+    # The outbound subquery sits in the SELECT clause, ahead of every WHERE
+    # placeholder, so its params come first.
+    noise = sorted(NOISE_LINK_HOSTS)
+    noise_sql = ",".join("?" * len(noise))
     tokens = [t.lower() for t in parsed.tokens]
     token_clauses: list[str] = []
     for token in tokens:
@@ -229,8 +225,9 @@ def search_bookmarks_meta(
             "WHERE bl.bookmark_id = b.id "
             "AND IFNULL(trim(l.domain), '') != '' "
             "AND lower(IFNULL(l.domain, '')) NOT IN "
-            "('x.com','www.x.com','twitter.com','www.twitter.com','t.co','pic.twitter.com','mobile.twitter.com','help.x.com'))"
+            f"({','.join('?' * len(noise))}))"
         )
+        params.extend(noise)
 
     if exclude_review:
         where.append("b.needs_review = 0")
@@ -293,14 +290,14 @@ def search_bookmarks_meta(
               SELECT group_concat(l.url, char(10))
               FROM bookmark_links bl JOIN links l ON l.id = bl.link_id
               WHERE bl.bookmark_id = b.id
-                AND lower(IFNULL(l.domain, '')) NOT IN ('x.com', 'www.x.com', 'twitter.com', 'www.twitter.com', 't.co', 'pic.twitter.com', 'mobile.twitter.com', 'help.x.com')
+                AND lower(IFNULL(l.domain, '')) NOT IN ({noise_sql})
             ),
             ''
           ) AS outbound
         FROM bookmarks b
         WHERE {' AND '.join(where)}
     """
-    rows = store.conn.execute(sql, params).fetchall()
+    rows = store.select(sql, [*noise, *params])
     scores = _fts_scores(store, parsed.tokens, match_any=match_any)
 
     ranked: list[tuple[float, int, str, str, sqlite3.Row]] = []
@@ -420,10 +417,6 @@ def search_bookmarks(
         allow_empty=allow_empty,
         active_only=active_only,
     ).hits
-
-
-def _has_token(blob: str, token: str) -> bool:
-    return _token_count(blob, token) > 0
 
 
 def _field_texts(row: sqlite3.Row) -> tuple[tuple[str, str], ...]:
@@ -569,10 +562,10 @@ def _fts_scores(store, tokens: list[str], *, match_any: bool = False) -> dict[in
     if not tokens:
         return {}
     try:
-        rows = store.conn.execute(
+        rows = store.select(
             "SELECT rowid, bm25(bookmarks_fts) AS rank FROM bookmarks_fts WHERE bookmarks_fts MATCH ?",
             (fts_query(tokens, match_any=match_any),),
-        ).fetchall()
+        )
     except sqlite3.OperationalError:
         return {}
     return {int(row["rowid"]): float(row["rank"]) for row in rows}

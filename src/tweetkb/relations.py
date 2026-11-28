@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .digest import build_digest
-from .search import NOISE_LINK_HOSTS
+from .util import NOISE_LINK_HOSTS
 
 DEFAULT_KINDS = ("url", "domain", "author")
 KIND_NAMES = {
@@ -52,10 +52,11 @@ def related_bookmarks(
     kinds: Iterable[str] | None = None,
     limit: int = 20,
 ) -> list[RelatedHit]:
-    center = store.conn.execute(
+    center_rows = store.select(
         "SELECT id, status_id FROM bookmarks WHERE status_id = ? AND is_deleted = 0",
         (status_id,),
-    ).fetchone()
+    )
+    center = center_rows[0] if center_rows else None
     if not center:
         raise ValueError(f"no bookmark with status_id {status_id}")
     selected = parse_kinds(kinds)
@@ -73,17 +74,15 @@ def author_map(store, handle: str, *, limit: int = 20) -> dict[str, Any]:
     needle = (handle or "").lstrip("@")
     if not needle:
         raise ValueError("author handle is required\nTry: tweetkb map --from HANDLE")
-    rows = list(
-        store.conn.execute(
-            """
-            SELECT b.id, b.status_id, b.tweet_text
-            FROM bookmarks b
-            WHERE b.is_deleted = 0 AND b.is_active = 1
-              AND lower(IFNULL(b.author_handle, '')) = lower(?)
-            ORDER BY b.captured_at DESC
-            """,
-            (needle,),
-        )
+    rows = store.select(
+        """
+        SELECT b.id, b.status_id, b.tweet_text
+        FROM bookmarks b
+        WHERE b.is_deleted = 0 AND b.is_active = 1
+          AND lower(IFNULL(b.author_handle, '')) = lower(?)
+        ORDER BY b.captured_at DESC
+        """,
+        (needle,),
     )
     if not rows:
         raise ValueError(f"no bookmarks from @{needle}")
@@ -92,7 +91,7 @@ def author_map(store, handle: str, *, limit: int = 20) -> dict[str, Any]:
     placeholders = ",".join("?" * len(ids))
     domains = [
         {"domain": row["domain"], "count": int(row["n"])}
-        for row in store.conn.execute(
+        for row in store.select(
             f"""
             SELECT l.domain, count(DISTINCT b.id) AS n
             FROM bookmark_links bl
@@ -109,7 +108,7 @@ def author_map(store, handle: str, *, limit: int = 20) -> dict[str, Any]:
     ]
     categories = [
         {"slug": row["category_slug"], "count": int(row["n"])}
-        for row in store.conn.execute(
+        for row in store.select(
             f"""
             SELECT c.category_slug, count(*) AS n
             FROM classifications c
@@ -263,7 +262,7 @@ def _hits_for_kind(store, bookmark_id: int, kind: str) -> list[RelatedHit]:
     noise = sorted(NOISE_LINK_HOSTS)
     noise_sql = ",".join("?" * len(noise))
     if kind == "url":
-        rows = store.conn.execute(
+        rows = store.select(
             f"""
             SELECT b.id, b.status_id, b.status_url, b.author_handle, b.tweet_text, l.url AS via,
                    IFNULL((SELECT c.category_slug FROM classifications c WHERE c.bookmark_id = b.id AND c.is_primary = 1 LIMIT 1), '') AS category
@@ -278,7 +277,7 @@ def _hits_for_kind(store, bookmark_id: int, kind: str) -> list[RelatedHit]:
         )
         return [_row_to_hit(row, "same_url") for row in rows]
     if kind == "domain":
-        rows = store.conn.execute(
+        rows = store.select(
             f"""
             SELECT b.id, b.status_id, b.status_url, b.author_handle, b.tweet_text, l.domain AS via,
                    IFNULL((SELECT c.category_slug FROM classifications c WHERE c.bookmark_id = b.id AND c.is_primary = 1 LIMIT 1), '') AS category
@@ -294,7 +293,7 @@ def _hits_for_kind(store, bookmark_id: int, kind: str) -> list[RelatedHit]:
         )
         return [_row_to_hit(row, "same_domain") for row in rows]
     if kind == "author":
-        rows = store.conn.execute(
+        rows = store.select(
             """
             SELECT b.id, b.status_id, b.status_url, b.author_handle, b.tweet_text, b.author_handle AS via,
                    IFNULL((SELECT c.category_slug FROM classifications c WHERE c.bookmark_id = b.id AND c.is_primary = 1 LIMIT 1), '') AS category
@@ -307,7 +306,7 @@ def _hits_for_kind(store, bookmark_id: int, kind: str) -> list[RelatedHit]:
         )
         return [_row_to_hit(row, "same_author") for row in rows]
     if kind == "cat":
-        rows = store.conn.execute(
+        rows = store.select(
             """
             SELECT b.id, b.status_id, b.status_url, b.author_handle, b.tweet_text, c.category_slug AS via,
                    c.category_slug AS category

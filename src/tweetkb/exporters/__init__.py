@@ -15,11 +15,3 @@ ADAPTERS = {
     "jsonl": export_jsonl,
     "csv": export_csv,
 }
-
-
-def get_adapter(name: str):
-    return ADAPTERS.get(name.lower())
-
-
-def list_adapters():
-    return list(ADAPTERS.keys())

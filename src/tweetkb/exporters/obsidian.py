@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from ..util import ensure_dir, slugify
+from ._common import export_row_rejected, normalize_category_sets
 
 
 def export_obsidian(
@@ -26,8 +27,7 @@ def export_obsidian(
     clusters_dir = ensure_dir(vault / "Clusters") if include_clusters else None
 
     bookmarks = store.list_bookmarks(include_inactive=include_inactive)
-    include_categories = {c.strip() for c in (include_categories or set()) if c.strip()}
-    exclude_categories = {c.strip() for c in (exclude_categories or set()) if c.strip()}
+    include_categories, exclude_categories = normalize_category_sets(include_categories, exclude_categories)
 
     exported = 0
     skipped = 0
@@ -36,30 +36,21 @@ def export_obsidian(
 
     for row in bookmarks:
         bookmark_id = int(row["id"])
-
-        # Apply filters
-        if row["is_deleted"]:
-            skipped += 1
-            continue
-        if not row["is_exportable"]:
-            skipped += 1
-            continue
-
         classifs = store.get_bookmark_classifications(bookmark_id)
         primary_cat = None
-        all_cats = []
         for c in classifs:
             if c["is_primary"]:
                 primary_cat = c["category_slug"]
-            all_cats.append(c["category_slug"])
-
-        if include_categories and primary_cat not in include_categories:
+        if export_row_rejected(
+            row,
+            primary_cat,
+            include_categories=include_categories,
+            exclude_categories=exclude_categories,
+            exclude_review=exclude_review,
+        ):
             skipped += 1
             continue
-        if exclude_categories and primary_cat in exclude_categories:
-            skipped += 1
-            continue
-        if exclude_review and row["needs_review"]:
+        if float(row.get("confidence", 0)) < min_confidence:
             skipped += 1
             continue
 

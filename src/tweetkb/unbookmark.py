@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from .review import ReviewState
 from .search import search_bookmarks
 
 
@@ -18,7 +19,7 @@ def list_unbookmark_candidates(store, query: str, limit: int = 50) -> list[Unboo
     out: list[UnbookmarkCandidate] = []
     for hit in hits:
         row = store.get_bookmark_by_status(hit.status_id)
-        if row and row["review_state"] == "unbookmarked":
+        if row and row["review_state"] == ReviewState.UNBOOKMARKED.value:
             continue
         out.append(
             UnbookmarkCandidate(
@@ -35,7 +36,7 @@ def mark_unbookmarked(store, status_id: str) -> None:
     row = store.get_bookmark_by_status(status_id)
     if not row:
         raise ValueError(f"bookmark not found: {status_id}\nTry: tweetkb search {status_id}")
-    store.review_bookmark(int(row["id"]), "unbookmarked")
+    store.review_bookmark(int(row["id"]), ReviewState.UNBOOKMARKED)
 
 
 def click_script(status_id: str) -> str:

@@ -1,7 +1,8 @@
 from pathlib import Path
 
-from tweetkb.classifier import classify_text, embed_text
+from tweetkb.classifier import classify_text
 from tweetkb.db import Store
+from tweetkb.embeddings import embed_text_local_hash as embed_text
 from tweetkb.exporters.obsidian import _note_filename as note_filename
 from tweetkb.exporters.obsidian import _note_stem, export_obsidian
 from tweetkb.exporters.spec import export_spec

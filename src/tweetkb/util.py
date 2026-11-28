@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import re
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
@@ -88,6 +91,34 @@ def stable_hash(value: str) -> str:
 def ensure_dir(path: Path) -> Path:
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+NOISE_LINK_HOSTS = {
+    "x.com",
+    "www.x.com",
+    "twitter.com",
+    "www.twitter.com",
+    "t.co",
+    "pic.twitter.com",
+    "mobile.twitter.com",
+    "help.x.com",
+}
+
+
+def open_urls(urls: list[str]) -> int:
+    """Open urls with the system opener. Rim helper shared by CLI and TUI."""
+    if not urls:
+        print("no urls to open", file=sys.stderr)
+        return 0
+    opener = shutil.which("open") or shutil.which("xdg-open")
+    if not opener:
+        print("no system opener found; install macOS open or xdg-open", file=sys.stderr)
+        print("Try: tweetkb search QUERY --json", file=sys.stderr)
+        return 1
+    for url in urls:
+        subprocess.run([opener, url], check=False)
+    print(f"opened={len(urls)}", file=sys.stderr)
+    return 0
 
 
 def link_domain(url: str) -> str:

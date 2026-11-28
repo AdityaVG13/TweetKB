@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .search import NOISE_LINK_HOSTS
+from .util import NOISE_LINK_HOSTS
 
 
 def build_digest(
@@ -20,20 +20,19 @@ def build_digest(
         where.append("b.captured_at >= ?")
         params.append(saved_after)
     clause = " AND ".join(where)
-    total = int(
-        store.conn.execute(f"SELECT count(*) AS n FROM bookmarks b WHERE {clause}", params).fetchone()["n"]
-    )
+    total = int(store.scalar(f"SELECT count(*) AS n FROM bookmarks b WHERE {clause}", params) or 0)
     inactive = int(
-        store.conn.execute(
+        store.scalar(
             "SELECT count(*) AS n FROM bookmarks b "
             "WHERE b.is_deleted = 0 AND b.is_active = 0"
             + (" AND b.captured_at >= ?" if saved_after else ""),
             [saved_after] if saved_after else [],
-        ).fetchone()["n"]
+        )
+        or 0
     )
     categories = [
         {"slug": row["category_slug"], "count": int(row["n"])}
-        for row in store.conn.execute(
+        for row in store.select(
             f"""
             SELECT c.category_slug, count(*) AS n
             FROM classifications c
@@ -47,7 +46,7 @@ def build_digest(
     ]
     authors = [
         {"handle": row["author_handle"], "count": int(row["n"])}
-        for row in store.conn.execute(
+        for row in store.select(
             f"""
             SELECT b.author_handle, count(*) AS n
             FROM bookmarks b
@@ -62,7 +61,7 @@ def build_digest(
     noise = sorted(NOISE_LINK_HOSTS)
     domains = [
         {"domain": row["domain"], "count": int(row["n"])}
-        for row in store.conn.execute(
+        for row in store.select(
             f"""
             SELECT l.domain, count(DISTINCT b.id) AS n
             FROM bookmark_links bl
@@ -79,13 +78,14 @@ def build_digest(
         )
     ]
     needs_review = int(
-        store.conn.execute(
+        store.scalar(
             f"SELECT count(*) AS n FROM bookmarks b WHERE {clause} AND b.needs_review = 1",
             params,
-        ).fetchone()["n"]
+        )
+        or 0
     )
     unclassified = int(
-        store.conn.execute(
+        store.scalar(
             f"""
             SELECT count(*) AS n
             FROM bookmarks b
@@ -95,16 +95,18 @@ def build_digest(
               )
             """,
             params,
-        ).fetchone()["n"]
+        )
+        or 0
     )
     thin = int(
-        store.conn.execute(
+        store.scalar(
             f"SELECT count(*) AS n FROM bookmarks b WHERE {clause} AND length(trim(b.tweet_text)) < 24",
             params,
-        ).fetchone()["n"]
+        )
+        or 0
     )
     with_outbound = int(
-        store.conn.execute(
+        store.scalar(
             f"""
             SELECT count(*) AS n
             FROM bookmarks b
@@ -118,7 +120,8 @@ def build_digest(
               )
             """,
             [*params, *noise],
-        ).fetchone()["n"]
+        )
+        or 0
     )
     return {
         "total": total,
@@ -144,7 +147,7 @@ def _top_tags(
     if saved_after:
         where.append("b.captured_at >= ?")
         params.append(saved_after)
-    rows = store.conn.execute(
+    rows = store.select(
         f"""
         SELECT t.name AS tag, count(*) AS n
         FROM bookmark_tags bt

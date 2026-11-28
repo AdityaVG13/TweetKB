@@ -7,6 +7,7 @@ from tweetkb.exporters.csv import export_csv
 from tweetkb.exporters.jsonl import export_jsonl
 from tweetkb.exporters.logseq import export_logseq
 from tweetkb.exporters.markdown import export_markdown
+from tweetkb.exporters.obsidian import export_obsidian
 
 
 def _classified(store, status_id: str, text: str, category: str, confidence: float):
@@ -76,6 +77,15 @@ def test_directory_exporters_skip_low_confidence(store, tmp_path):
     logseq_dir = tmp_path / "logseq"
     assert export_logseq(store, logseq_dir, min_confidence=0.5) == (1, 1)
     assert len(list((logseq_dir / "pages").glob("*.md"))) == 1
+
+
+def test_obsidian_exporter_filters_low_confidence(store, tmp_path):
+    _classified(store, "1", "high confidence", "coding", 0.9)
+    _classified(store, "2", "low confidence", "misc", 0.2)
+
+    vault = tmp_path / "vault"
+    assert export_obsidian(store, vault, min_confidence=0.5) == (1, 1)
+    assert len(list((vault / "Bookmarks").glob("*.md"))) == 1
 
 
 def test_directory_exporters_do_not_promote_raw_chrome_to_tweet_body(store, tmp_path):

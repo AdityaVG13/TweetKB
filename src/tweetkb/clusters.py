@@ -16,16 +16,13 @@ def generate_clusters(
     # Clusters are derived data. Clear the previous heuristic membership so a
     # rerun reflects the current classifications instead of accumulating stale
     # memberships beside the new ones.
-    store.conn.execute(
-        """DELETE FROM cluster_members
-           WHERE cluster_id IN (SELECT id FROM clusters WHERE method = 'heuristic')"""
-    )
+    store.clear_heuristic_cluster_memberships()
 
     # Get all classified bookmarks grouped by primary category
     bookmarks_by_cat: dict[str, list[dict]] = defaultdict(list)
 
     active = " AND b.is_active = 1" if active_only else ""
-    rows = store.conn.execute(
+    rows = store.select(
         f"""
         SELECT b.id, b.tweet_text, c.category_slug, c.confidence
         FROM bookmarks b
@@ -33,7 +30,7 @@ def generate_clusters(
         WHERE b.is_deleted = 0{active} AND c.confidence >= ?
         """,
         (min_confidence,),
-    ).fetchall()
+    )
     for row in rows:
         bookmarks_by_cat[row["category_slug"]].append({
             "id": int(row["id"]),
@@ -93,7 +90,7 @@ def _split_by_entities(bookmarks: list[dict], store) -> dict[str, list[dict]]:
     ids = [int(bm["id"]) for bm in bookmarks]
     if ids:
         placeholders = ",".join("?" * len(ids))
-        rows = store.conn.execute(
+        rows = store.select(
             f"""
             SELECT be.bookmark_id, lower(e.normalized_name) AS name
             FROM bookmark_entities be
@@ -101,7 +98,7 @@ def _split_by_entities(bookmarks: list[dict], store) -> dict[str, list[dict]]:
             WHERE be.bookmark_id IN ({placeholders})
             """,
             ids,
-        ).fetchall()
+        )
         for row in rows:
             name = row["name"]
             bookmark_id = int(row["bookmark_id"])
@@ -138,29 +135,9 @@ def _upsert_cluster(
     now: str,
 ) -> int:
     """Insert or update a cluster."""
-    existing = store.conn.execute("SELECT id FROM clusters WHERE slug = ?", (slug,)).fetchone()
-    if existing:
-        store.conn.execute(
-            """UPDATE clusters SET label=?, summary=?, updated_at=? WHERE id=?""",
-            (label, summary, now, int(existing["id"])),
-        )
-        store.conn.commit()
-        return int(existing["id"])
-
-    store.conn.execute(
-        """INSERT INTO clusters(slug, label, summary, method, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?)""",
-        (slug, label, summary, method, now, now),
-    )
-    store.conn.commit()
-    return int(store.conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+    return store.upsert_cluster(slug, label, summary, method, now)
 
 
 def _add_cluster_member(store, cluster_id: int, bookmark_id: int, score: float) -> None:
     """Add a bookmark to a cluster."""
-    store.conn.execute(
-        """INSERT OR REPLACE INTO cluster_members(cluster_id, bookmark_id, score)
-           VALUES (?, ?, ?)""",
-        (cluster_id, bookmark_id, score),
-    )
-    store.conn.commit()
+    store.add_cluster_member(cluster_id, bookmark_id, score)

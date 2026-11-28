@@ -98,28 +98,3 @@ def embed_text(
 
     # Fallback
     return embed_text_local_hash(text, dims), "local-hash", "hash-v1"
-
-
-def cosine_similarity(a: list[float], b: list[float]) -> float:
-    """Compute cosine similarity between two vectors."""
-    if len(a) != len(b):
-        return 0.0
-    dot = sum(x * y for x, y in zip(a, b))
-    norm_a = math.sqrt(sum(x * x for x in a))
-    norm_b = math.sqrt(sum(x * x for x in b))
-    if norm_a == 0 or norm_b == 0:
-        return 0.0
-    return dot / (norm_a * norm_b)
-
-
-def embedding_dims(provider: str, model: str) -> int:
-    """Return expected embedding dimensions for provider/model."""
-    if provider == "openai":
-        if model == "text-embedding-3-small":
-            return 1536
-        if model == "text-embedding-3-large":
-            return 3072
-        return 1536
-    if provider == "ollama":
-        return 768  # nomic-embed-text default
-    return 64  # local-hash default

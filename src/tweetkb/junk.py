@@ -34,7 +34,7 @@ class JunkCandidate:
 
 
 def list_junk_candidates(store, limit: int = 50) -> list[JunkCandidate]:
-    rows = store.conn.execute(
+    rows = store.select(
         """
         SELECT
           b.id,
@@ -54,7 +54,7 @@ def list_junk_candidates(store, limit: int = 50) -> list[JunkCandidate]:
         GROUP BY b.id
         ORDER BY b.captured_at DESC, b.id DESC
         """
-    ).fetchall()
+    )
     candidates: list[JunkCandidate] = []
     for row in rows:
         reason = _junk_reason(row)

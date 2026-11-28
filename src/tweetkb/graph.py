@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-from collections import defaultdict
 from pathlib import Path
 
 
@@ -141,19 +140,3 @@ def export_graph_json(store, out_path: Path) -> None:
     """Export full graph as JSON."""
     graph = build_graph(store)
     out_path.write_text(json.dumps(graph, indent=2, ensure_ascii=False))
-
-
-def get_graph_stats(graph: dict) -> dict:
-    """Compute stats from a graph dict."""
-    nodes_by_type = defaultdict(int)
-    edges_by_rel = defaultdict(int)
-    for node in graph.get("nodes", []):
-        nodes_by_type[node.get("type", "unknown")] += 1
-    for edge in graph.get("edges", []):
-        edges_by_rel[edge.get("relation", "unknown")] += 1
-    return {
-        "node_count": len(graph.get("nodes", [])),
-        "edge_count": len(graph.get("edges", [])),
-        "nodes_by_type": dict(nodes_by_type),
-        "edges_by_relation": dict(edges_by_rel),
-    }

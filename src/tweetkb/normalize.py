@@ -179,9 +179,9 @@ def repair_links_from_text(store) -> dict[str, int]:
     """Backfill outbound URLs reconstructed from stored tweet_text. No browser."""
     bookmarks = 0
     urls = 0
-    rows = store.conn.execute(
+    rows = store.select(
         "SELECT id, status_url, tweet_text FROM bookmarks WHERE is_deleted = 0"
-    ).fetchall()
+    )
     for row in rows:
         bookmark_id = int(row["id"])
         found = outbound_links(urls_from_tweet_text(row["tweet_text"] or ""), row["status_url"] or "")

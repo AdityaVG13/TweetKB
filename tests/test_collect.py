@@ -7,7 +7,7 @@ import shutil
 import pytest
 from conftest import add_bookmark
 
-from tweetkb.checkpoint import Checkpoint
+from tweetkb.browser_js import browser_script, extractor_js
 from tweetkb.cli import _dispatch, _interactive_command_for_choice, _make_collector
 from tweetkb.collector import BrowserHarnessCollector, CollectResult
 from tweetkb.db import Store
@@ -16,7 +16,7 @@ from tweetkb.db import Store
 def test_apple_events_collect_does_not_require_browser_harness(monkeypatch, tmp_path):
     store = Store(tmp_path / "db.sqlite3", create=True)
     store.init()
-    collector = BrowserHarnessCollector(store=store, checkpoint=Checkpoint(tmp_path / "checkpoint.json"))
+    collector = BrowserHarnessCollector(store=store)
     monkeypatch.setattr(shutil, "which", lambda _name: None)
     monkeypatch.setattr(
         collector,
@@ -48,7 +48,7 @@ def test_cli_apple_events_collect_does_not_call_ensure_available(monkeypatch, tm
     store = Store(db_path, create=True)
     store.init()
     store.close()
-    monkeypatch.setattr("tweetkb.cli._make_collector", lambda store, args: FakeCollector())
+    monkeypatch.setattr("tweetkb.commands.collect._make_collector", lambda store, args: FakeCollector())
     args = argparse.Namespace(
         cmd="collect",
         limit=100,
@@ -75,7 +75,7 @@ def test_cli_apple_events_collect_does_not_call_ensure_available(monkeypatch, tm
 def test_apple_events_collect_fails_closed_when_bookmarks_tab_not_selected(monkeypatch, tmp_path):
     store = Store(tmp_path / "db.sqlite3", create=True)
     store.init()
-    collector = BrowserHarnessCollector(store=store, checkpoint=Checkpoint(tmp_path / "checkpoint.json"))
+    collector = BrowserHarnessCollector(store=store)
     scripts = []
 
     def fake_eval(_app, _tab, script):
@@ -104,11 +104,7 @@ def test_apple_events_collect_fails_closed_when_bookmarks_tab_not_selected(monke
 
 
 def test_browser_harness_all_script_is_unbounded_and_stops_at_existing(tmp_path):
-    collector = BrowserHarnessCollector(
-        store=object(),
-        checkpoint=Checkpoint(tmp_path / "checkpoint.json"),
-    )
-    script = collector._browser_script(
+    script = browser_script(
         limit=None,
         batch_size=20,
         wait_seconds=0.01,
@@ -129,11 +125,7 @@ def test_browser_harness_all_script_is_unbounded_and_stops_at_existing(tmp_path)
 
 
 def test_extractor_js_is_valid_javascript(tmp_path):
-    collector = BrowserHarnessCollector(
-        store=object(),
-        checkpoint=Checkpoint(tmp_path / "checkpoint.json"),
-    )
-    script = collector._extractor_js()
+    script = extractor_js()
     declaration = "const tweetTextNodes = Array.from(article.querySelectorAll('[data-testid=\"tweetText\"]'))"
     assert declaration in script
     assert script.index(declaration) < script.index("const tweetText = tweetTextNodes")
@@ -169,20 +161,10 @@ def _collected_item(status_id: str) -> dict:
     }
 
 
-def test_collector_default_checkpoint_lives_beside_the_database(tmp_path):
-    store = Store(tmp_path / "db.sqlite3", create=True)
-    store.init()
-    collector = BrowserHarnessCollector(store=store)
-
-    assert collector.checkpoint.path == tmp_path / "checkpoint.json"
-
-    store.close()
-
-
 def test_public_collect_rejects_partial_reconcile_before_touching_browser(tmp_path):
     store = Store(tmp_path / "db.sqlite3", create=True)
     store.init()
-    collector = BrowserHarnessCollector(store=store, checkpoint=Checkpoint(tmp_path / "checkpoint.json"))
+    collector = BrowserHarnessCollector(store=store)
 
     with pytest.raises(ValueError, match="reconcile requires"):
         collector.collect(reconcile=True, all_bookmarks=False, apple_events=True)
@@ -195,7 +177,7 @@ def test_incomplete_scan_does_not_retire_rows(tmp_path):
     store.init()
     add_bookmark(store, "1", "kept", handle="alice")
     add_bookmark(store, "2", "must stay active", handle="alice")
-    collector = BrowserHarnessCollector(store=store, checkpoint=Checkpoint(tmp_path / "checkpoint.json"))
+    collector = BrowserHarnessCollector(store=store)
 
     result = collector._save_payload(
         {"items": [_collected_item("1")], "batches": 1, "scan_complete": False},
@@ -216,7 +198,7 @@ def test_completed_scan_retires_unseen_rows(tmp_path):
     store.init()
     add_bookmark(store, "1", "kept", handle="alice")
     add_bookmark(store, "2", "retired", handle="alice")
-    collector = BrowserHarnessCollector(store=store, checkpoint=Checkpoint(tmp_path / "checkpoint.json"))
+    collector = BrowserHarnessCollector(store=store)
 
     result = collector._save_payload(
         {
@@ -242,7 +224,7 @@ def test_completed_scan_requires_bottom_proof_before_reconcile(tmp_path):
     store = Store(tmp_path / "db.sqlite3", create=True)
     store.init()
     add_bookmark(store, "1", "kept", handle="alice")
-    collector = BrowserHarnessCollector(store=store, checkpoint=Checkpoint(tmp_path / "checkpoint.json"))
+    collector = BrowserHarnessCollector(store=store)
 
     rejected = collector._save_payload(
         {
@@ -283,7 +265,7 @@ def test_non_end_stop_reason_never_reconciles_even_with_bottom(tmp_path):
     store.init()
     add_bookmark(store, "1", "kept", handle="alice")
     add_bookmark(store, "2", "retired", handle="alice")
-    collector = BrowserHarnessCollector(store=store, checkpoint=Checkpoint(tmp_path / "checkpoint.json"))
+    collector = BrowserHarnessCollector(store=store)
 
     result = collector._save_payload(
         {
@@ -366,7 +348,6 @@ def test_normal_chrome_restart_is_opt_in(monkeypatch, tmp_path, allow_restart):
     store.init()
     collector = BrowserHarnessCollector(
         store=store,
-        checkpoint=Checkpoint(tmp_path / "checkpoint.json"),
         allow_chrome_restart=allow_restart,
     )
     captured = {}
@@ -408,7 +389,6 @@ def test_normal_chrome_apple_events_fallback_preserves_status_and_known_streak(
     store.init()
     collector = BrowserHarnessCollector(
         store=store,
-        checkpoint=Checkpoint(tmp_path / "checkpoint.json"),
     )
     captured = {}
 
@@ -442,7 +422,7 @@ def test_normal_chrome_apple_events_fallback_preserves_status_and_known_streak(
 def test_make_collector_passes_allow_chrome_restart(monkeypatch, tmp_path):
     store = Store(tmp_path / "db.sqlite3", create=True)
     store.init()
-    monkeypatch.setattr("tweetkb.cli.load_config", lambda: {})
+    monkeypatch.setattr("tweetkb.commands._common.load_config", lambda: {})
     args = argparse.Namespace(
         browser_app=None,
         browser_profile=None,

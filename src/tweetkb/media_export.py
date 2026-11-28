@@ -87,7 +87,7 @@ def _media_records(store, limit: int | None = None) -> list[dict[str, Any]]:
           AND ce.metadata_json LIKE '%"media"%'
         ORDER BY b.captured_at DESC, b.id DESC, ce.captured_at DESC
     """
-    rows = list(store.conn.execute(sql))
+    rows = store.select(sql)
     records: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
     for row in rows:

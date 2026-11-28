@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from ..util import ensure_dir
+from ._common import export_row_rejected, normalize_category_sets
 
 
 def export_spec(
@@ -21,8 +22,7 @@ def export_spec(
 ) -> tuple[int, int]:
     """Export bookmarks as a static interactive HTML analysis spec."""
     out_dir = ensure_dir(Path(out_dir))
-    include_categories = {c.strip() for c in (include_categories or set()) if c.strip()}
-    exclude_categories = {c.strip() for c in (exclude_categories or set()) if c.strip()}
+    include_categories, exclude_categories = normalize_category_sets(include_categories, exclude_categories)
 
     exported = 0
     skipped = 0
@@ -32,23 +32,16 @@ def export_spec(
 
     for row in store.list_bookmarks(include_inactive=include_inactive):
         bookmark_id = int(row["id"])
-        if row["is_deleted"]:
-            skipped += 1
-            continue
-        if not row["is_exportable"]:
-            skipped += 1
-            continue
-
         classifs = store.get_bookmark_classifications(bookmark_id)
         primary = _primary_category(classifs)
         confidence = _primary_confidence(classifs)
-        if include_categories and primary not in include_categories:
-            skipped += 1
-            continue
-        if exclude_categories and primary in exclude_categories:
-            skipped += 1
-            continue
-        if exclude_review and row["needs_review"]:
+        if export_row_rejected(
+            row,
+            primary,
+            include_categories=include_categories,
+            exclude_categories=exclude_categories,
+            exclude_review=exclude_review,
+        ):
             skipped += 1
             continue
         if confidence < min_confidence:

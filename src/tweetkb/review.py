@@ -10,38 +10,23 @@ class ReviewState(str, Enum):
     EXCLUDED = "excluded"
     ARCHIVED = "archived"
     PROJECT_CANDIDATE = "project-candidate"
+    UNBOOKMARKED = "unbookmarked"
 
 
-REVIEW_ACTIONS = {
-    "approve": ReviewState.APPROVED,
-    "exclude": ReviewState.EXCLUDED,
-    "archive": ReviewState.ARCHIVED,
-    "mark-project": ReviewState.PROJECT_CANDIDATE,
-    "unmark": ReviewState.NEEDS_REVIEW,
-}
+# States whose rows belong in the review queue. Terminal states
+# (approved, excluded, ...) must never carry needs_review=1.
+QUEUED_STATES = frozenset({ReviewState.NEW, ReviewState.NEEDS_REVIEW})
 
 
-def apply_review_action(store, bookmark_id: int, action: str, note: str = "") -> bool:
-    """Apply a review action to a bookmark. Returns True if action was valid."""
-    if action not in REVIEW_ACTIONS:
-        return False
-    state = REVIEW_ACTIONS[action].value
-    exportable = False if action == "exclude" else True if action in {"approve", "unmark"} else None
-    store.review_bookmark(bookmark_id, state, note, exportable=exportable)
-    return True
+def state_is_queued(state: ReviewState | str) -> bool:
+    """Whether a row in this review state may sit in the review queue."""
+    return parse_review_state(state) in QUEUED_STATES
 
 
-def list_review_queue(store, filters: dict | None = None) -> list:
-    """List bookmarks in review queue based on filters."""
-    filters = filters or {}
-    review_state = filters.get("review_state")
-    category = filters.get("category")
-    q = filters.get("q")
-
-    needs_review = store.list_bookmarks(
-        needs_review=True,
-        review_state=review_state,
-        category=category,
-        q=q,
-    )
-    return needs_review
+def parse_review_state(value: ReviewState | str) -> ReviewState:
+    """Coerce a stored or user-supplied review state, rejecting unknown values."""
+    try:
+        return ReviewState(value)
+    except ValueError:
+        allowed = ", ".join(sorted(item.value for item in ReviewState))
+        raise ValueError(f"Unknown review state: {value!r} (expected one of: {allowed})") from None
