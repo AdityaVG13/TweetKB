@@ -1,17 +1,12 @@
 from __future__ import annotations
 
-import http.client
 import json
 import socket
-import threading
-from http.server import ThreadingHTTPServer
 
-import pytest
-from conftest import add_bookmark
+from conftest import add_bookmark, api_call
 
 from tweetkb.server import (
     MAX_BODY_BYTES,
-    ReviewServer,
     _bookmark_payload,
     host_header_allowed,
     origin_allowed,
@@ -65,33 +60,10 @@ def test_origin_allowed_requires_same_origin_for_browser_writes():
     assert not origin_allowed("null", "127.0.0.1:8765", 8765)
 
 
-@pytest.fixture
-def review_port(db_path):
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), ReviewServer(db_path).handler())
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield int(httpd.server_port)
-    finally:
-        httpd.shutdown()
-        thread.join(timeout=5)
-        httpd.server_close()
-
-
-def _call(port, method, path, *, body=None, headers=None):
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-    try:
-        conn.request(method, path, body=body, headers=headers or {})
-        response = conn.getresponse()
-        return response.status, response.read()
-    finally:
-        conn.close()
-
-
 def test_review_server_rejects_foreign_host_headers(store, review_port):
     bookmark_id = add_bookmark(store, "11", "rust notes")
 
-    status, raw = _call(
+    status, raw = api_call(
         review_port,
         "GET",
         "/api/bookmarks",
@@ -101,7 +73,7 @@ def test_review_server_rejects_foreign_host_headers(store, review_port):
     assert status == 403
     assert json.loads(raw) == {"error": "invalid host"}
 
-    status, raw = _call(
+    status, raw = api_call(
         review_port,
         "GET",
         "/api/bookmarks",
@@ -118,7 +90,7 @@ def test_review_server_rejects_cross_origin_posts(store, review_port):
     path = f"/api/bookmarks/{bookmark_id}"
     body = json.dumps({"needs_review": False, "review_note": "checked"})
 
-    status, raw = _call(
+    status, raw = api_call(
         review_port,
         "POST",
         path,
@@ -134,7 +106,7 @@ def test_review_server_rejects_cross_origin_posts(store, review_port):
     assert after["needs_review"] == before["needs_review"]
     assert after["review_note"] == before["review_note"]
 
-    status, raw = _call(
+    status, raw = api_call(
         review_port,
         "POST",
         path,
@@ -155,7 +127,7 @@ def test_review_server_requires_json_content_type(store, review_port):
     bookmark_id = add_bookmark(store, "11", "rust notes")
     before = dict(store.get_bookmark(bookmark_id))
 
-    status, raw = _call(
+    status, raw = api_call(
         review_port,
         "POST",
         f"/api/bookmarks/{bookmark_id}",
@@ -173,7 +145,7 @@ def test_review_server_requires_json_content_type(store, review_port):
 def test_review_server_rejects_oversized_bodies(store, review_port):
     bookmark_id = add_bookmark(store, "11", "rust notes")
 
-    status, raw = _call(
+    status, raw = api_call(
         review_port,
         "POST",
         f"/api/bookmarks/{bookmark_id}",

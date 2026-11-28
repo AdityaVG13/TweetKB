@@ -912,6 +912,88 @@ class Store:
     def get_category(self, slug: str) -> sqlite3.Row | None:
         return self.conn.execute("SELECT * FROM categories WHERE slug = ?", (slug,)).fetchone()
 
+    @staticmethod
+    def validate_category_slug(slug: str) -> str:
+        """Normalize a user-supplied slug; rejects anything not URL/table safe."""
+        normalized = slug.strip().lower().replace(" ", "-").replace("_", "-")
+        if not normalized or not re.fullmatch(r"[a-z0-9][a-z0-9-]*[a-z0-9]", normalized):
+            raise ValueError(
+                f"Invalid category slug: {slug!r} (use lowercase letters, numbers, hyphens)"
+            )
+        return normalized
+
+    def get_category_rules(self) -> list[dict[str, Any]]:
+        """Matching rules for every category, custom rows included.
+
+        Falls back to the built-in taxonomy when the table predates rules.
+        """
+        from .classifier import default_rules
+
+        rows = list(self.conn.execute("SELECT * FROM categories ORDER BY label"))
+        if not rows or "keywords_json" not in rows[0].keys():
+            return default_rules()
+        rules = []
+        for row in rows:
+            try:
+                keywords = tuple(json.loads(row["keywords_json"] or "[]"))
+            except (json.JSONDecodeError, TypeError):
+                keywords = ()
+            try:
+                domains = dict(json.loads(row["domains_json"] or "{}"))
+            except (json.JSONDecodeError, TypeError, ValueError):
+                domains = {}
+            rules.append(
+                {
+                    "slug": row["slug"],
+                    "label": row["label"],
+                    "keywords": keywords,
+                    "domains": domains,
+                }
+            )
+        return rules or default_rules()
+
+    def add_custom_category(
+        self,
+        slug: str,
+        label: str = "",
+        keywords: Sequence[str] = (),
+        domains: dict[str, float] | None = None,
+    ) -> str:
+        """Add a user-defined category. Built-in slugs are reserved."""
+        from .classifier import CATEGORIES
+
+        normalized = self.validate_category_slug(slug)
+        if normalized in CATEGORIES:
+            raise ValueError(f"Category {normalized!r} is built in and cannot be redefined")
+        if self.get_category(normalized) is not None:
+            raise ValueError(f"Category {normalized!r} already exists")
+        clean_keywords = tuple(dict.fromkeys(k.strip().lower() for k in keywords if k and k.strip()))
+        clean_domains = {d.strip().lower(): float(w) for d, w in (domains or {}).items() if d.strip()}
+        self.conn.execute(
+            """INSERT INTO categories(slug, label, description, export_default, review_default,
+                                      keywords_json, domains_json, is_custom)
+               VALUES (?, ?, ?, 1, 0, ?, ?, 1)""",
+            (
+                normalized,
+                label.strip() or normalized.replace("-", " ").title(),
+                "User-defined category",
+                json.dumps(list(clean_keywords)),
+                json.dumps(clean_domains),
+            ),
+        )
+        self._commit()
+        return normalized
+
+    def remove_custom_category(self, slug: str) -> None:
+        """Remove a user-defined category. Built-ins are protected."""
+        row = self.get_category(slug.strip().lower())
+        if row is None:
+            raise ValueError(f"Unknown category: {slug!r}")
+        if not row["is_custom"]:
+            raise ValueError(f"Category {slug!r} is built in and cannot be removed")
+        self.conn.execute("DELETE FROM categories WHERE slug = ?", (row["slug"],))
+        self._commit()
+
     def get_clusters(self, *, active_only: bool = True) -> list[sqlite3.Row]:
         if active_only:
             return list(

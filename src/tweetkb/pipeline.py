@@ -33,10 +33,11 @@ def analyze_document(
     text: str,
     links: Sequence[str] = (),
     provider: str = "local-hash",
+    rules: list[dict] | None = None,
 ) -> Analysis:
     """Pure analysis. No database, no network, no LLM."""
     frozen_links = tuple(links)
-    classification = classify_text(text, frozen_links)
+    classification = classify_text(text, frozen_links, rules=rules)
     entities = tuple(extract_entities(text, frozen_links))
     vector, embed_provider, embed_model = embed_text(text, provider=provider)
     return Analysis(

@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import datetime, timezone
 
-SCHEMA_VERSION = 5
+from .classifier import CATEGORIES, DOMAIN_CATEGORY_BOOSTS, KEYWORDS
+
+SCHEMA_VERSION = 6
 
 # Schema v1: legacy single-table with JSON columns
 SCHEMA_V1 = """
@@ -148,7 +151,10 @@ CREATE TABLE IF NOT EXISTS categories (
   label TEXT NOT NULL,
   description TEXT,
   export_default INTEGER NOT NULL DEFAULT 1,
-  review_default INTEGER NOT NULL DEFAULT 0
+  review_default INTEGER NOT NULL DEFAULT 0,
+  keywords_json TEXT NOT NULL DEFAULT '[]',
+  domains_json TEXT NOT NULL DEFAULT '{}',
+  is_custom INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS classifications (
@@ -734,7 +740,8 @@ def init_fresh(conn: sqlite3.Connection) -> None:
         "INSERT OR IGNORE INTO categories(slug, label, description, export_default, review_default) VALUES (?, ?, ?, ?, ?)",
         CATEGORY_SEED,
     )
-    apply_migration(conn, SCHEMA_VERSION, "fresh init v5")
+    _backfill_builtin_rules(conn)
+    apply_migration(conn, SCHEMA_VERSION, "fresh init v6")
     conn.commit()
 
 
@@ -769,6 +776,49 @@ def migrate_to_v5(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def _builtin_domain_boosts() -> dict[str, dict[str, float]]:
+    """Invert DOMAIN_CATEGORY_BOOSTS into per-category domain weights."""
+    inverted: dict[str, dict[str, float]] = {}
+    for domain, boosts in DOMAIN_CATEGORY_BOOSTS.items():
+        for cat, weight in boosts.items():
+            inverted.setdefault(cat, {})[domain] = float(weight)
+    return inverted
+
+
+def _backfill_builtin_rules(conn: sqlite3.Connection) -> None:
+    """Fill matching rules for shipped categories that lack them.
+
+    Idempotent: only touches built-in rows still carrying empty rules, so
+    user edits (custom rows, of which built-ins have none yet) are never
+    overwritten.
+    """
+    boosts = _builtin_domain_boosts()
+    for slug in CATEGORIES:
+        keywords = list(KEYWORDS.get(slug, ()))
+        domains = boosts.get(slug, {})
+        conn.execute(
+            """UPDATE categories SET keywords_json = ?, domains_json = ?
+               WHERE slug = ? AND is_custom = 0 AND keywords_json = '[]'""",
+            (json.dumps(keywords), json.dumps(domains), slug),
+        )
+
+
+def migrate_to_v6(conn: sqlite3.Connection) -> None:
+    """Store category matching rules so users can add their own categories."""
+    repair_v2(conn)
+    columns = set(_table_columns(conn, "categories"))
+    if "keywords_json" not in columns:
+        conn.execute("ALTER TABLE categories ADD COLUMN keywords_json TEXT NOT NULL DEFAULT '[]'")
+    if "domains_json" not in columns:
+        conn.execute("ALTER TABLE categories ADD COLUMN domains_json TEXT NOT NULL DEFAULT '{}'")
+    if "is_custom" not in columns:
+        conn.execute("ALTER TABLE categories ADD COLUMN is_custom INTEGER NOT NULL DEFAULT 0")
+    _backfill_builtin_rules(conn)
+    if get_schema_version(conn) < 6:
+        apply_migration(conn, 6, "add category matching rules")
+    conn.commit()
+
+
 def migrate(conn: sqlite3.Connection) -> None:
     """Run all pending migrations."""
     version = get_schema_version(conn)
@@ -796,4 +846,6 @@ def migrate(conn: sqlite3.Connection) -> None:
         migrate_to_v4(conn)
     if get_schema_version(conn) < 5:
         migrate_to_v5(conn)
+    if get_schema_version(conn) < 6:
+        migrate_to_v6(conn)
     repair_v2(conn)

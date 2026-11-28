@@ -40,6 +40,13 @@ COMMANDS = [
         "notes": "Default provider is local-hash. No LLM. No network.",
     },
     {
+        "name": "category",
+        "read": False,
+        "json": True,
+        "usage": "tweetkb category list [--json] | tweetkb category add SLUG --keywords KWS [--label LABEL] [--domains DOM=WEIGHT,...] [--no-reanalyze] | tweetkb category remove SLUG",
+        "notes": "User-defined categories with keyword and domain matching rules. Adding re-runs classification. Built-ins cannot be removed.",
+    },
+    {
         "name": "stats",
         "read": True,
         "json": True,
@@ -248,6 +255,7 @@ KNOWN_COMMANDS = [
     "next",
     "unbookmark",
     "repair-links",
+    "category",
 ]
 
 

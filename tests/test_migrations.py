@@ -5,7 +5,7 @@ from tweetkb.migrations import SCHEMA_VERSION, migrate
 
 def test_schema_version():
     """Schema version is set correctly."""
-    assert SCHEMA_VERSION == 5
+    assert SCHEMA_VERSION == 6
 
 
 def test_migrate_creates_tables(tmp_path: Path):
@@ -76,7 +76,7 @@ def test_migrate_legacy_v1_preserves_bookmarks(tmp_path: Path):
     ).fetchone()
     assert tag["name"] == "agents"
     version = conn.execute("SELECT max(version) AS v FROM schema_migrations").fetchone()["v"]
-    assert version == 5
+    assert version == 6
     conn.close()
 
 
@@ -138,7 +138,7 @@ def test_migrate_adds_content_enrichments(tmp_path: Path):
     tables = [r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
     assert "content_enrichments" in tables
     version = conn.execute("SELECT max(version) AS v FROM schema_migrations").fetchone()["v"]
-    assert version == 5
+    assert version == 6
     conn.close()
 
 

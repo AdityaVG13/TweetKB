@@ -5,6 +5,7 @@ from collections import Counter
 from typing import Any
 
 from .conversation import looks_like_question
+from .util import NOISE_LINK_HOSTS, link_domain
 
 CATEGORIES = (
     "ai-agents",
@@ -164,58 +165,164 @@ DOMAIN_CATEGORY_BOOSTS = {
     "youtube.com": {"video": 1},
 }
 
-# X/Twitter links captured in a bookmark are almost always navigation or the
-# saved post's own media. They are not topical evidence, so they must neither
-# boost nor penalize a category.
-NOISE_DOMAINS = {
-    "x.com", "www.x.com", "twitter.com", "www.twitter.com", "t.co",
-    "pic.twitter.com", "mobile.twitter.com", "help.x.com",
-}
-
 WORD_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9_+-]{1,}")
-ENTITY_RE = re.compile(
-    r"\b(?:[A-Z][A-Za-z0-9]+(?:\s+[A-Z][A-Za-z0-9]+){0,3}|"
-    r"GPT-\d(?:\.\d)?|Claude|Gemini|Llama|Qwen|MCP|API|SDK|WANDr?|CLI)\b"
-)
 
 
-def classify_text(text: str, links: list[str] | tuple[str, ...] = ()) -> dict[str, Any]:
+def default_rules() -> list[dict[str, Any]]:
+    """The built-in category rule set, derived from the module constants."""
+    domain_boosts: dict[str, dict[str, float]] = {}
+    for domain, boosts in DOMAIN_CATEGORY_BOOSTS.items():
+        for cat, weight in boosts.items():
+            domain_boosts.setdefault(cat, {})[domain] = float(weight)
+    return [
+        {
+            "slug": cat,
+            "label": CATEGORY_LABELS.get(cat, cat),
+            "keywords": KEYWORDS.get(cat, ()),
+            "domains": domain_boosts.get(cat, {}),
+        }
+        for cat in CATEGORIES
+    ]
+
+
+def _normalize_rules(rules: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    if rules is None:
+        return default_rules()
+    normalized = []
+    for rule in rules:
+        slug = str(rule.get("slug") or "").strip()
+        if not slug:
+            continue
+        keywords = rule.get("keywords") or ()
+        domains = rule.get("domains") or {}
+        normalized.append(
+            {
+                "slug": slug,
+                "label": str(rule.get("label") or slug),
+                "keywords": tuple(keywords),
+                "domains": dict(domains),
+            }
+        )
+    return normalized
+
+
+def _levenshtein(a: str, b: str, limit: int = 2) -> int:
+    """Bounded edit distance; returns limit + 1 when over budget."""
+    if abs(len(a) - len(b)) > limit:
+        return limit + 1
+    previous = list(range(len(b) + 1))
+    for i, ca in enumerate(a, start=1):
+        current = [i]
+        row_min = i
+        for j, cb in enumerate(b, start=1):
+            cost = 0 if ca == cb else 1
+            value = min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + cost)
+            current.append(value)
+            row_min = min(row_min, value)
+        if row_min > limit:
+            return limit + 1
+        previous = current
+    return previous[-1]
+
+
+def _word_tokens(text: str) -> set[str]:
+    return {w.lower() for w in WORD_RE.findall(text) if len(w) > 2}
+
+
+def classify_text(
+    text: str,
+    links: list[str] | tuple[str, ...] = (),
+    rules: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     frozen_links = tuple(links)
     lower = text.lower()
+    active = _normalize_rules(rules)
     hits = (
-        *_keyword_hits(lower),
-        *_domain_hits(frozen_links),
+        *_keyword_hits(lower, active),
+        *_fuzzy_token_hits(lower, active),
+        *_domain_hits(frozen_links, active),
         *_structure_hits(frozen_links),
     )
-    scores: dict[str, float] = {cat: 0.0 for cat in CATEGORIES}
-    signals: dict[str, list[str]] = {cat: [] for cat in CATEGORIES}
+    scores: dict[str, float] = {rule["slug"]: 0.0 for rule in active}
+    signals: dict[str, list[str]] = {rule["slug"]: [] for rule in active}
     for cat, weight, signal in hits:
         if cat not in scores:
             continue
         scores[cat] += weight
         signals[cat].append(signal)
-    return _classification_from_scores(text, frozen_links, scores, signals)
+    fallback = "misc" if "misc" in scores else next(iter(scores), "misc")
+    return _classification_from_scores(text, frozen_links, scores, signals, fallback)
 
 
-def _keyword_hits(lower: str) -> tuple[tuple[str, float, str], ...]:
+def _keyword_hits(lower: str, rules: list[dict[str, Any]]) -> tuple[tuple[str, float, str], ...]:
     return tuple(
-        (cat, 2.0 if " " in word else 1.0, f"keyword:{word}")
-        for cat, words in KEYWORDS.items()
-        for word in words
-        if word in lower
+        (rule["slug"], 2.0 if " " in word else 1.0, f"keyword:{word}")
+        for rule in rules
+        for word in rule["keywords"]
+        if word and word in lower
     )
 
 
-def _domain_hits(links: tuple[str, ...]) -> tuple[tuple[str, float, str], ...]:
+def _fuzzy_token_hits(lower: str, rules: list[dict[str, Any]]) -> tuple[tuple[str, float, str], ...]:
+    """Token overlap for phrases plus bounded near-miss for single tokens.
+
+    Offline and deliberately conservative: phrases need at least half their
+    tokens present, and near-miss only applies to tokens of 5+ characters
+    within an edit distance of 2.
+    """
+    tokens = _word_tokens(lower)
+    if not tokens:
+        return ()
+    hits: list[tuple[str, float, str]] = []
+    for rule in rules:
+        for word in rule["keywords"]:
+            phrase = str(word).lower()
+            if not phrase or phrase in lower:
+                continue
+            parts = [part for part in WORD_RE.findall(phrase) if len(part) > 2]
+            if len(parts) >= 2:
+                overlap = sum(1 for part in parts if part.lower() in tokens)
+                ratio = overlap / len(parts)
+                if ratio >= 0.5:
+                    hits.append((rule["slug"], round(1.5 * ratio, 3), f"overlap:{word}"))
+            elif len(parts) == 1 and len(parts[0]) >= 5:
+                target = parts[0].lower()
+                if target in tokens:
+                    continue
+                for token in tokens:
+                    if len(token) >= 5 and abs(len(token) - len(target)) <= 2:
+                        if _levenshtein(token, target) <= 2:
+                            hits.append((rule["slug"], 0.75, f"near-miss:{word}~{token}"))
+                            break
+    return tuple(hits)
+
+
+def _domain_hits(
+    links: tuple[str, ...], rules: list[dict[str, Any]]
+) -> tuple[tuple[str, float, str], ...]:
+    # X/Twitter links captured in a bookmark are almost always navigation or the
+    # saved post's own media. They are not topical evidence, so they must neither
+    # boost nor penalize a category.
     out: list[tuple[str, float, str]] = []
+    slugs = {rule["slug"] for rule in rules}
+    custom_boosts: dict[str, dict[str, float]] = {}
+    for rule in rules:
+        for domain, weight in rule["domains"].items():
+            custom_boosts.setdefault(domain, {})[rule["slug"]] = float(weight)
     for url in links:
         domain = link_domain(url)
-        if domain in NOISE_DOMAINS:
+        if domain in NOISE_LINK_HOSTS:
             continue
-        boosts = DOMAIN_CATEGORY_BOOSTS.get(domain)
+        boosts: dict[str, float] = {cat: float(weight) for cat, weight in DOMAIN_CATEGORY_BOOSTS.get(domain, {}).items()}
+        for cat, weight in custom_boosts.get(domain, {}).items():
+            boosts[cat] = boosts.get(cat, 0.0) + weight
         if not boosts:
             continue
-        out.extend((cat, float(boost), f"domain:{domain}") for cat, boost in boosts.items())
+        out.extend(
+            (cat, float(boost), f"domain:{domain}")
+            for cat, boost in boosts.items()
+            if cat in slugs
+        )
     return tuple(out)
 
 
@@ -238,6 +345,7 @@ def _classification_from_scores(
     links: tuple[str, ...],
     scores: dict[str, float],
     signals: dict[str, list[str]],
+    fallback: str = "misc",
 ) -> dict[str, Any]:
     sorted_cats = sorted(scores.items(), key=lambda x: -x[1])
     top_cats = [(cat, score) for cat, score in sorted_cats if score > 0]
@@ -252,7 +360,7 @@ def _classification_from_scores(
             "method": "keyword+url",
             "rationale": "; ".join(rationales[:3]) if rationales else "matched category keywords",
         })
-    primary = categories[0]["slug"] if categories else "misc"
+    primary = categories[0]["slug"] if categories else fallback
     primary_conf = categories[0]["confidence"] if categories else 0.1
     if not any(item["slug"] == primary for item in categories):
         categories.append(
@@ -265,9 +373,8 @@ def _classification_from_scores(
         )
     extra_tags = {"question"} if looks_like_question(text) else set()
     tags = sorted({primary, *top_terms(text), *domain_tags(links), *extra_tags})
-    entities = extract_entities(text, links)
     needs_review = (
-        primary == "misc"
+        primary == fallback
         or primary_conf < 0.45
         or len([c for c in categories if c["confidence"] > 0.4]) == 0
     )
@@ -276,7 +383,6 @@ def _classification_from_scores(
         "categories": categories,
         "confidence": primary_conf,
         "tags": tags[:12],
-        "entities": entities,
         "needs_review": needs_review,
         "summary": summarize(text),
         "why_it_matters": why_it_matters(text, primary, links),
@@ -339,33 +445,10 @@ def domain_tags(links: list[str] | tuple[str, ...]) -> list[str]:
     tags: list[str] = []
     for url in links:
         domain = link_domain(url)
-        if not domain or domain in NOISE_DOMAINS:
+        if not domain or domain in NOISE_LINK_HOSTS:
             continue
         head = domain.split(".")[0]
         if head in {"www", "x"}:
             continue
         tags.append(head)
     return tags
-
-
-def link_domain(url: str) -> str:
-    try:
-        from urllib.parse import urlparse
-        return urlparse(url).netloc.lower().removeprefix("www.")
-    except Exception:
-        return ""
-
-
-def extract_entities(text: str, links: list[str] | tuple[str, ...] = ()) -> list[str]:
-    entities = {m.group(0).strip() for m in ENTITY_RE.finditer(text)}
-    for url in links:
-        domain = link_domain(url)
-        if domain:
-            entities.add(domain.split(".")[0])
-    return sorted(e for e in entities if e)[:20]
-
-
-def embed_text(text: str, dims: int = 64) -> list[float]:
-    from .embeddings import embed_text_local_hash
-
-    return embed_text_local_hash(text, dims=dims)

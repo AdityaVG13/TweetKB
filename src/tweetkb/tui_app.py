@@ -8,19 +8,104 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.events import Key
 from textual.message import Message
-from textual.widgets import Footer, Input, Label, Static
+from textual.screen import ModalScreen
+from textual.widgets import Button, Footer, Input, Label, Static
 
+from .analyzer import run_analysis
 from .digest import build_digest
 from .graphview import ascii_flowchart, category_meters, mermaid_flowchart, sonar_scope
 from .normalize import display_tweet_text
 from .relations import related_bookmarks
 from .search import SearchHit, search_bookmarks_meta
+from .util import open_urls
 
 
 class HitHighlighted(Message):
     def __init__(self, hit: SearchHit) -> None:
         self.hit = hit
         super().__init__()
+
+
+class CategoryScreen(ModalScreen[str | None]):
+    """Add or remove custom categories. Add triggers re-classification."""
+
+    CSS = """
+    #category_dialog { width: 64; height: auto; max-height: 90%; border: tall #1a4a44; padding: 1 2; }
+    #category_dialog Input { margin: 0 0 1 0; }
+    #category_dialog Button { margin: 0 1 1 0; }
+    """
+
+    def __init__(self, store: Any) -> None:
+        super().__init__()
+        self.store = store
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="category_dialog"):
+            yield Label("CATEGORIES  ·  built-ins cannot be removed", classes="pane-label")
+            yield Input(placeholder="slug  e.g. gardening", id="cat-slug")
+            yield Input(placeholder="label  e.g. Gardening", id="cat-label")
+            yield Input(placeholder="keywords, comma separated", id="cat-keywords")
+            yield Input(placeholder="domain boosts  e.g. gardenweb.com=4", id="cat-domains")
+            with Horizontal():
+                yield Button("Add", id="cat-add")
+                yield Button("Close", id="cat-close")
+            yield Label("CUSTOM", classes="pane-label")
+            with Vertical(id="cat-custom"):
+                for row in self.store.get_categories():
+                    if row["is_custom"]:
+                        yield Button(f"remove {row['slug']}", name=row["slug"], classes="cat-remove")
+
+    async def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "cat-close":
+            self.dismiss(None)
+            return
+        if event.button.id == "cat-add":
+            self._add()
+            return
+        if "cat-remove" in (event.button.classes or ()):
+            await self._remove(str(event.button.name or ""))
+
+    def _parse_domains(self, value: str) -> dict[str, float]:
+        domains: dict[str, float] = {}
+        for item in (value or "").split(","):
+            item = item.strip()
+            if not item:
+                continue
+            if "=" in item:
+                domain, _, weight = item.partition("=")
+                domains[domain.strip().lower()] = float(weight)
+            else:
+                domains[item.lower()] = 1.0
+        return domains
+
+    def _add(self) -> None:
+        slug = self.query_one("#cat-slug", Input).value.strip()
+        label = self.query_one("#cat-label", Input).value.strip()
+        keywords = [item.strip() for item in self.query_one("#cat-keywords", Input).value.split(",") if item.strip()]
+        try:
+            domains = self._parse_domains(self.query_one("#cat-domains", Input).value)
+            added = self.store.add_custom_category(slug, label=label, keywords=keywords, domains=domains)
+        except ValueError as exc:
+            self.notify(str(exc), severity="error", timeout=4)
+            return
+        self.dismiss(added)
+
+    async def _remove(self, slug: str) -> None:
+        try:
+            self.store.remove_custom_category(slug)
+        except ValueError as exc:
+            self.notify(str(exc), severity="error", timeout=4)
+            return
+        self.notify(f"removed {slug}", timeout=2)
+        container = self.query_one("#cat-custom", Vertical)
+        await container.remove_children()
+        await container.mount(
+            *[
+                Button(f"remove {row['slug']}", name=row["slug"], classes="cat-remove")
+                for row in self.store.get_categories()
+                if row["is_custom"]
+            ]
+        )
 
 
 class HitPane(Static):
@@ -143,6 +228,7 @@ class TweetKBApp(App[int]):
         Binding("o", "open_tweet", "open tweet"),
         Binding("l", "open_link", "open link"),
         Binding("g", "toggle_graph", "related view"),
+        Binding("c", "manage_categories", "categories"),
         Binding("question_mark", "show_help", "help", key_display="?"),
     ]
 
@@ -178,7 +264,13 @@ class TweetKBApp(App[int]):
         self.query_one("#search", Input).focus()
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
-        if isinstance(self.focused, Input) and action in {"toggle_graph", "open_tweet", "open_link", "focus_search"}:
+        if isinstance(self.focused, Input) and action in {
+            "toggle_graph",
+            "open_tweet",
+            "open_link",
+            "focus_search",
+            "manage_categories",
+        }:
             return False
         return True
 
@@ -209,9 +301,24 @@ class TweetKBApp(App[int]):
             return
         self.exit(0)
 
+    async def action_manage_categories(self) -> None:
+        added = await self.push_screen(CategoryScreen(self.store))
+        if added:
+            self.notify(f"added {added} — re-running classification", timeout=3)
+            self.run_worker(self._reanalyze, thread=True)
+
+    def _reanalyze(self) -> None:
+        run_analysis(self.store, stage="classify", changed_only=False)
+        self.call_from_thread(self._after_reanalyze)
+
+    def _after_reanalyze(self) -> None:
+        self.digest = build_digest(self.store, limit=8)
+        self.query_one("#meters", Static).update(self._meter_text())
+        self.notify("classification updated", timeout=3)
+
     def action_show_help(self) -> None:
         self.notify(
-            "esc quit (or leave search)  ·  tab panes  ·  enter open tweet  ·  l open link  ·  / search  ·  g related",
+            "esc quit (or leave search)  ·  tab panes  ·  enter open tweet  ·  l open link  ·  / search  ·  g related  ·  c categories",
             timeout=5,
         )
 
@@ -230,9 +337,7 @@ class TweetKBApp(App[int]):
         if not hit or not hit.status_url:
             self.notify("no tweet URL on this hit", severity="warning", timeout=3)
             return
-        from .cli import _open_urls
-
-        _open_urls([hit.status_url])
+        open_urls([hit.status_url])
         self.notify(f"opened tweet {hit.status_id}", timeout=2)
 
     def action_open_link(self) -> None:
@@ -245,9 +350,7 @@ class TweetKBApp(App[int]):
         if not url:
             self.notify("no outbound link — use enter for the tweet", severity="warning", timeout=3)
             return
-        from .cli import _open_urls
-
-        _open_urls([url])
+        open_urls([url])
         self.notify(f"opened {url}", timeout=2)
 
     async def on_input_submitted(self, event: Input.Submitted) -> None:

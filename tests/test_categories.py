@@ -7,6 +7,7 @@ apart again.
 """
 
 from tweetkb import categories, classifier
+from tweetkb.classifier import KEYWORDS
 from tweetkb.db import Store
 from tweetkb.migrations import CATEGORY_SEED
 
@@ -28,4 +29,23 @@ def test_fresh_database_seeds_full_taxonomy(tmp_path):
 
     assert set(seeded) == set(classifier.CATEGORIES)
     assert all(seeded[slug] == classifier.CATEGORY_LABELS[slug] for slug in seeded)
+    store.close()
+
+
+def test_builtin_rows_carry_matching_rules(tmp_path):
+    import json
+
+    store = Store(tmp_path / "db.sqlite3", create=True)
+    store.init()
+
+    rows = {
+        row["slug"]: row
+        for row in store.conn.execute("SELECT slug, keywords_json, domains_json, is_custom FROM categories")
+    }
+
+    assert set(rows) == set(classifier.CATEGORIES)
+    for slug, row in rows.items():
+        assert json.loads(row["keywords_json"]) == list(KEYWORDS.get(slug, ()))
+        assert row["is_custom"] == 0
+    assert json.loads(rows["papers"]["domains_json"]).get("arxiv.org", 0) > 0
     store.close()

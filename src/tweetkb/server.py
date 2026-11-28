@@ -137,7 +137,7 @@ class ReviewServer:
                 if parsed.path.startswith("/api/"):
                     self._json({"error": "not found"}, status=404)
                     return
-                self._html(index_html())
+                self._html(index_html(_index_labels(db_path)))
 
             def do_POST(self):
                 if self._reject_host():
@@ -155,6 +155,17 @@ class ReviewServer:
                     self._json({"error": "content-type must be application/json"}, status=415)
                     return
                 parsed = urlparse(self.path)
+                try:
+                    data = self._read_json()
+                except _BodyTooLarge:
+                    self._json({"error": "request body too large"}, status=413)
+                    return
+                except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+                    self._json({"error": "invalid JSON body"}, status=400)
+                    return
+                if parsed.path == "/api/categories":
+                    self._categories(data)
+                    return
                 parts = parsed.path.split("/")
                 if (
                     len(parts) == 4
@@ -165,14 +176,6 @@ class ReviewServer:
                     bookmark_id = int(parts[3])
                 else:
                     self._json({"error": "not found"}, status=404)
-                    return
-                try:
-                    data = self._read_json()
-                except _BodyTooLarge:
-                    self._json({"error": "request body too large"}, status=413)
-                    return
-                except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
-                    self._json({"error": "invalid JSON body"}, status=400)
                     return
                 store = Store(db_path)
                 row = store.get_bookmark(bookmark_id)
@@ -222,12 +225,7 @@ class ReviewServer:
                         primary=category,
                         confidence=target["confidence"],
                     )
-                store.conn.execute(
-                    "UPDATE bookmarks SET needs_review=?, review_note=?, "
-                    "updated_at=datetime('now') WHERE id=?",
-                    (1 if needs_review else 0, review_note, bookmark_id),
-                )
-                store.conn.commit()
+                store.set_review_fields(bookmark_id, needs_review, review_note)
                 store.close()
                 self._json({"ok": True})
                 return
@@ -247,6 +245,47 @@ class ReviewServer:
                     raise ValueError("JSON body must be an object")
                 return data
 
+            def _categories(self, data: dict) -> None:
+                action = data.get("action", "list")
+                store = Store(db_path)
+                try:
+                    if action == "list":
+                        self._json({"categories": _category_labels(store)})
+                    elif action == "add":
+                        keywords = data.get("keywords", [])
+                        if isinstance(keywords, str):
+                            keywords = [item.strip() for item in keywords.split(",") if item.strip()]
+                        domains = data.get("domains", {})
+                        if isinstance(domains, str):
+                            parsed_domains: dict[str, float] = {}
+                            for item in domains.split(","):
+                                item = item.strip()
+                                if not item:
+                                    continue
+                                if "=" in item:
+                                    domain, _, weight = item.partition("=")
+                                    parsed_domains[domain.strip().lower()] = float(weight)
+                                else:
+                                    parsed_domains[item.lower()] = 1.0
+                            domains = parsed_domains
+                        slug = store.add_custom_category(
+                            str(data.get("slug") or ""),
+                            label=str(data.get("label") or ""),
+                            keywords=list(keywords),
+                            domains=dict(domains),
+                        )
+                        self._json({"ok": True, "slug": slug})
+                    elif action == "remove":
+                        store.remove_custom_category(str(data.get("slug") or ""))
+                        self._json({"ok": True})
+                    else:
+                        self._json({"error": "unknown action"}, status=400)
+                except ValueError as exc:
+                    self._json({"error": str(exc)}, status=400)
+                finally:
+                    store.close()
+                return
+
             def _bookmarks(self, query: str):
                 args = parse_qs(query)
                 category = args.get("category", [""])[0] or None
@@ -259,8 +298,10 @@ class ReviewServer:
                     for row in store.list_bookmarks(category=category, needs_review=review, q=q)
                 ]
                 stats = store.stats()
+                labels = _category_labels(store)
+                custom = [row["slug"] for row in store.get_categories() if row["is_custom"]]
                 store.close()
-                return {"bookmarks": rows, "stats": stats, "categories": CATEGORY_LABELS}
+                return {"bookmarks": rows, "stats": stats, "categories": labels, "custom_categories": custom}
 
             def _json(self, payload, status: int = 200):
                 body = json.dumps(payload).encode("utf-8")
@@ -294,8 +335,24 @@ class ReviewServer:
         httpd.serve_forever()
 
 
-def index_html() -> str:
-    categories = "".join(f'<option value="{html.escape(k)}">{html.escape(v)}</option>' for k, v in CATEGORY_LABELS.items())
+def _category_labels(store) -> dict[str, str]:
+    """Display labels keyed by slug, custom categories included."""
+    labels = {row["slug"]: row["label"] for row in store.get_categories()}
+    return labels or dict(CATEGORY_LABELS)
+
+
+def _index_labels(db_path) -> dict[str, str]:
+    store = Store(db_path)
+    try:
+        return _category_labels(store)
+    finally:
+        store.close()
+
+
+def index_html(labels: dict[str, str] | None = None) -> str:
+    categories = "".join(
+        f'<option value="{html.escape(k)}">{html.escape(v)}</option>' for k, v in (labels or CATEGORY_LABELS).items()
+    )
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -331,6 +388,10 @@ a {{ color:#0f62fe; }}
 <select id="review"><option value="">All</option><option value="1">Needs review</option><option value="0">Reviewed</option></select>
 <button onclick="load()">Search</button>
 <span id="stats" class="meta"></span>
+<details><summary>Categories</summary>
+<div class="row"><input id="cat-slug" placeholder="slug"><input id="cat-label" placeholder="Label"><input id="cat-keywords" placeholder="keywords, comma separated"><input id="cat-domains" placeholder="domain=weight, ..."><button onclick="addCategory()">Add</button></div>
+<div id="catlist" class="row"></div>
+</details>
 </header>
 <main>
 <section id="list"></section>
@@ -347,6 +408,14 @@ async function load() {{
   const res = await fetch('/api/bookmarks?' + p.toString());
   const data = await res.json();
   rows = data.bookmarks;
+  if (data.categories) {{
+    const current = category.value;
+    category.innerHTML = '<option value="">All categories</option>' + Object.entries(data.categories).map(([k, v]) => `<option value="${{k}}">${{escapeHtml(v)}}</option>`).join('');
+    if (current && data.categories[current]) category.value = current;
+  }}
+  if (data.custom_categories) {{
+    document.getElementById('catlist').innerHTML = data.custom_categories.map(k => `<span class="pill">${{escapeHtml(k)}} <a href="#" onclick="removeCategory('${{k}}');return false">remove</a></span>`).join(' ');
+  }}
   stats.textContent = `${{data.stats.active ?? data.stats.total}} active, ${{data.stats.needs_review}} need review`;
   list.innerHTML = rows.map(r => `<div class="item" onclick="show(${{r.id}})" id="row-${{r.id}}"><strong>${{escapeHtml(r.summary || r.tweet_text.slice(0,90))}}</strong><div class="meta">@${{escapeHtml(r.author_handle || '')}} · ${{escapeHtml(r.category)}} · ${{Math.round(r.confidence*100)}}%</div></div>`).join('');
 }}
@@ -376,6 +445,17 @@ async function save(needsReview) {{
   show(selected.id);
 }}
 function escapeHtml(s) {{ return String(s || '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c])); }}
+async function addCategory() {{
+  const body = {{action:'add', slug: document.getElementById('cat-slug').value, label: document.getElementById('cat-label').value, keywords: document.getElementById('cat-keywords').value, domains: document.getElementById('cat-domains').value}};
+  const res = await fetch('/api/categories', {{method:'POST', headers:{{'content-type':'application/json'}}, body:JSON.stringify(body)}});
+  if (!res.ok) {{ alert(await res.text()); return; }}
+  await load();
+}}
+async function removeCategory(slug) {{
+  const res = await fetch('/api/categories', {{method:'POST', headers:{{'content-type':'application/json'}}, body:JSON.stringify({{action:'remove', slug}})}});
+  if (!res.ok) {{ alert(await res.text()); return; }}
+  await load();
+}}
 q.addEventListener('keydown', e => {{ if(e.key === 'Enter') load(); }});
 load();
 </script>

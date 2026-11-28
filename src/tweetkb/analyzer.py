@@ -3,8 +3,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from .enricher import enriched_text_for_analysis
 from .pipeline import analysis_key, analyze_document
+from .review import ReviewState, parse_review_state
 
 ANALYSIS_STAGES = ("classify", "entities", "embed")
 
@@ -13,19 +13,11 @@ def _stage_provider(stage: str, provider: str) -> str:
     return provider if stage == "embed" else ""
 
 
-def _embedding_current(store, bookmark_id: int, provider: str, analysis_hash: str) -> bool:
-    row = store.conn.execute(
-        "SELECT content_hash FROM embeddings WHERE bookmark_id = ? AND provider = ? ORDER BY updated_at DESC LIMIT 1",
-        (bookmark_id, provider),
-    ).fetchone()
-    return bool(row and row["content_hash"] == analysis_hash)
-
-
 def _stage_current(store, bookmark_id: int, stage: str, provider: str, analysis_hash: str) -> bool:
     stage_provider = _stage_provider(stage, provider)
     if store.analysis_state_current(bookmark_id, stage, stage_provider, analysis_hash):
         return True
-    return stage == "embed" and _embedding_current(store, bookmark_id, provider, analysis_hash)
+    return stage == "embed" and store.embedding_current(bookmark_id, provider, analysis_hash)
 
 
 def _persist_analysis(store, bookmark_id: int, analysis, stages: list[str], text: str) -> dict[str, int]:
@@ -66,28 +58,6 @@ def _persist_analysis(store, bookmark_id: int, analysis, stages: list[str], text
     return {"classified": classified, "entities_added": entities_added, "embedded": embedded}
 
 
-def analyze_bookmark(
-    store,
-    bookmark_row,
-    provider: str = "local-hash",
-    changed_only: bool = True,
-) -> dict[str, Any]:
-    bookmark_id = int(bookmark_row["id"])
-    text = bookmark_row["tweet_text"] or ""
-    text = enriched_text_for_analysis(store, bookmark_id, text)
-    links = [r["url"] for r in store.get_bookmark_links(bookmark_id)]
-    analysis = analyze_document(text, links, provider=provider)
-    _persist_analysis(store, bookmark_id, analysis, list(ANALYSIS_STAGES), text)
-    return {
-        "bookmark_id": bookmark_id,
-        "primary": analysis.primary,
-        "categories": list(analysis.categories),
-        "confidence": analysis.confidence,
-        "entities": [name for name, _, _ in analysis.entities],
-        "embedding_provider": analysis.embed_provider,
-    }
-
-
 def run_analysis(
     store,
     stage: str = "all",
@@ -96,7 +66,7 @@ def run_analysis(
     include_categories: set[str] | None = None,
     exclude_categories: set[str] | None = None,
     needs_review: bool | None = None,
-    review_state: str | None = None,
+    review_state: ReviewState | str | None = None,
     limit: int | None = None,
     progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
@@ -110,7 +80,7 @@ def run_analysis(
         include_categories=include_categories,
         exclude_categories=exclude_categories,
         needs_review=needs_review,
-        review_state=review_state,
+        review_state=parse_review_state(review_state).value if review_state else None,
         limit=limit,
     )
     selected = len(bookmarks)
@@ -120,11 +90,13 @@ def run_analysis(
     bookmark_ids = [int(row["id"]) for row in bookmarks]
     links_by_id = store.link_urls_for_ids(bookmark_ids)
     enrichments_by_id = store.enrichment_texts_for_ids(bookmark_ids)
+    rules = store.get_category_rules() if "classify" in stages else []
 
     with store.transaction():
         for index, row in enumerate(bookmarks, start=1):
             bookmark_id = int(row["id"])
             status_id = row["status_id"]
+            loud = index == 1 or index == selected or index % 100 == 0
             text = row["tweet_text"] or ""
             extra = enrichments_by_id.get(bookmark_id) or []
             if extra:
@@ -137,13 +109,13 @@ def run_analysis(
                     item for item in stages if not _stage_current(store, bookmark_id, item, provider, analysis_hash)
                 ]
                 if not active_stages:
-                    if progress and (index == 1 or index == selected or index % 100 == 0):
+                    if progress and loud:
                         progress(f"analysis: {index}/{selected} skipped unchanged")
                     continue
             total += 1
-            if progress and (index == 1 or index == selected or index % 100 == 0):
+            if progress and loud:
                 progress(f"analysis: {index}/{selected} processing {status_id}")
-            analysis = analyze_document(text, links, provider=provider)
+            analysis = analyze_document(text, links, provider=provider, rules=rules)
             counts = _persist_analysis(store, bookmark_id, analysis, active_stages, text)
             classified += counts["classified"]
             entities_added += counts["entities_added"]

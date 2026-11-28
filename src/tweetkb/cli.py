@@ -8,6 +8,9 @@ from .commands import (
     analyze as analyze_cmd,
 )
 from .commands import (
+    categories as categories_cmd,
+)
+from .commands import (
     collect as collect_cmd,
 )
 from .commands import (
@@ -64,6 +67,7 @@ def main(argv: list[str] | None = None) -> int:
     analyze_cmd.register_projects(sub)
     export_cmd.register_export(sub)
     curate_cmd.register_review(sub)
+    categories_cmd.register_category(sub)
     analyze_cmd.register_graph(sub)
     read_cmd.register_search(sub)
     read_cmd.register_listing(sub)
@@ -146,6 +150,7 @@ def _dispatch(args, db_path: Path) -> int:
         "review": curate_cmd.run,
         "unbookmark": curate_cmd.run,
         "repair-links": curate_cmd.run,
+        "category": categories_cmd.run,
         "analyze": analyze_cmd.run,
         "classify": analyze_cmd.run,
         "entities": analyze_cmd.run,

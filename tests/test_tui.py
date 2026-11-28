@@ -81,3 +81,55 @@ def test_tui_large_result_does_not_mount_one_widget_per_hit(store):
             assert "2/40" in str(app.query_one("#hits_label").render())
 
     asyncio.run(scenario())
+
+
+
+async def _press_button(pilot, screen, selector: str) -> None:
+    """Keyboard-activate a button: mouse clicks do not reach modal buttons under run_test."""
+    from textual.widgets import Button
+
+    screen.query_one(selector, Button).focus()
+    await pilot.press("enter")
+    await pilot.pause()
+
+
+def test_tui_category_screen_add_and_remove(store):
+    from tweetkb.tui_app import CategoryScreen
+
+    app = TweetKBApp(store)
+
+    async def scenario() -> None:
+        async with app.run_test() as pilot:
+            await app.push_screen(CategoryScreen(store))
+            screen = app.screen
+            assert isinstance(screen, CategoryScreen)
+            screen.query_one("#cat-slug").value = "gardening"
+            screen.query_one("#cat-keywords").value = "garden,plants"
+            await _press_button(pilot, screen, "#cat-add")
+            assert store.get_category("gardening") is not None
+            assert not isinstance(app.screen, CategoryScreen)
+
+            await app.push_screen(CategoryScreen(store))
+            assert isinstance(app.screen, CategoryScreen)
+            assert len(app.screen.query(".cat-remove")) == 1
+            await _press_button(pilot, app.screen, ".cat-remove")
+            assert store.get_category("gardening") is None
+            assert len(app.screen.query(".cat-remove")) == 0
+
+    asyncio.run(scenario())
+
+
+def test_tui_category_screen_rejects_builtin(store):
+    from tweetkb.tui_app import CategoryScreen
+
+    app = TweetKBApp(store)
+
+    async def scenario() -> None:
+        async with app.run_test() as pilot:
+            await app.push_screen(CategoryScreen(store))
+            screen = app.screen
+            screen.query_one("#cat-slug").value = "coding"
+            await _press_button(pilot, screen, "#cat-add")
+            assert isinstance(app.screen, CategoryScreen)
+
+    asyncio.run(scenario())
