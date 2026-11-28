@@ -86,3 +86,43 @@ def test_list_json_includes_custom(tmp_path, capsys):
     assert code == 0
     payload = json.loads(capsys.readouterr().out)
     assert {row["slug"] for row in payload if row["is_custom"]} == {"gardening"}
+
+
+def test_remove_deletes_labels_and_reanalyzes(tmp_path, capsys):
+    db_path = tmp_path / "db.sqlite3"
+    store = Store(db_path, create=True)
+    store.init()
+    store.add_custom_category("gardening", keywords=("soil",))
+    add_bookmark(store, "9", "my soil mix for tomato plants", handle="alice")
+    store.close()
+
+    code = _dispatch(_args(category_cmd="remove", slug="gardening", no_reanalyze=False), db_path)
+
+    assert code == 0
+    store = Store(db_path)
+    slugs = {row["category_slug"] for row in store.conn.execute("SELECT category_slug FROM classifications")}
+    assert "gardening" not in slugs
+    assert store.get_category("gardening") is None
+    capsys.readouterr()
+    store.close()
+
+
+def test_remove_no_reanalyze_skips_refresh(tmp_path, capsys):
+    db_path = tmp_path / "db.sqlite3"
+    store = Store(db_path, create=True)
+    store.init()
+    store.add_custom_category("gardening", keywords=("soil",))
+    add_bookmark(store, "9", "my soil mix for tomato plants", handle="alice")
+    store.close()
+
+    code = _dispatch(_args(category_cmd="remove", slug="gardening", no_reanalyze=True), db_path)
+
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "removed gardening" in out
+    assert "selected=" not in out
+    store = Store(db_path)
+    assert store.get_category("gardening") is None
+    slugs = {row["category_slug"] for row in store.conn.execute("SELECT category_slug FROM classifications")}
+    assert "gardening" not in slugs
+    store.close()

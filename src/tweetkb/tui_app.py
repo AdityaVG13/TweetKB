@@ -38,6 +38,7 @@ class CategoryScreen(ModalScreen[str | None]):
     def __init__(self, store: Any) -> None:
         super().__init__()
         self.store = store
+        self.removed = False
 
     def compose(self) -> ComposeResult:
         with Vertical(id="category_dialog"):
@@ -57,7 +58,7 @@ class CategoryScreen(ModalScreen[str | None]):
 
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "cat-close":
-            self.dismiss(None)
+            self.dismiss("removed" if self.removed else None)
             return
         if event.button.id == "cat-add":
             self._add()
@@ -96,6 +97,7 @@ class CategoryScreen(ModalScreen[str | None]):
         except ValueError as exc:
             self.notify(str(exc), severity="error", timeout=4)
             return
+        self.removed = True
         self.notify(f"removed {slug}", timeout=2)
         container = self.query_one("#cat-custom", Vertical)
         await container.remove_children()
@@ -302,9 +304,12 @@ class TweetKBApp(App[int]):
         self.exit(0)
 
     async def action_manage_categories(self) -> None:
-        added = await self.push_screen(CategoryScreen(self.store))
-        if added:
-            self.notify(f"added {added} — re-running classification", timeout=3)
+        changed = await self.push_screen(CategoryScreen(self.store))
+        if changed == "removed":
+            self.notify("removed category — re-running classification", timeout=3)
+            self.run_worker(self._reanalyze, thread=True)
+        elif changed:
+            self.notify(f"added {changed} — re-running classification", timeout=3)
             self.run_worker(self._reanalyze, thread=True)
 
     def _reanalyze(self) -> None:

@@ -2,6 +2,7 @@
 
 Categories are data: built-ins ship matching rules, users can add their own.
 Adding a category re-runs classification so existing bookmarks pick it up.
+Removing one deletes its labels and re-runs classification so they disappear.
 """
 from __future__ import annotations
 
@@ -33,6 +34,11 @@ def register_category(sub) -> None:
     )
     category_remove = category_sub.add_parser("remove", help="Remove a custom category")
     category_remove.add_argument("slug", help="Custom category slug")
+    category_remove.add_argument(
+        "--no-reanalyze",
+        action="store_true",
+        help="Skip re-running classification after removing",
+    )
 
 
 def _parse_domains(value: str) -> dict[str, float]:
@@ -82,6 +88,12 @@ def _cmd_add(args, store) -> int:
 def _cmd_remove(args, store) -> int:
     store.remove_custom_category(args.slug)
     print(f"removed {args.slug.strip().lower()}")
+    if not getattr(args, "no_reanalyze", False):
+        from ..analyzer import run_analysis
+        from ._common import _print_analysis_result, _print_progress
+
+        result = run_analysis(store, stage="classify", changed_only=False, progress=_print_progress)
+        _print_analysis_result(result)
     return 0
 
 

@@ -2,7 +2,7 @@
 
 import json
 
-from conftest import api_call
+from conftest import add_bookmark, api_call
 
 HEADERS = {"Content-Type": "application/json"}
 
@@ -42,3 +42,17 @@ def test_categories_add_and_remove_roundtrip(store, review_port):
     status, payload = _post(review_port, {"action": "remove", "slug": "coding"})
     assert status == 400
     assert "built in" in payload["error"]
+
+
+def test_categories_web_add_refreshes_and_remove_cleans_labels(store, review_port):
+    add_bookmark(store, "9", "my soil mix for tomato plants", handle="alice")
+
+    status, payload = _post(review_port, {"action": "add", "slug": "gardening", "keywords": "soil"})
+    assert status == 200
+    slugs = {row["category_slug"] for row in store.conn.execute("SELECT category_slug FROM classifications")}
+    assert "gardening" in slugs
+
+    status, payload = _post(review_port, {"action": "remove", "slug": "gardening"})
+    assert status == 200
+    slugs = {row["category_slug"] for row in store.conn.execute("SELECT category_slug FROM classifications")}
+    assert "gardening" not in slugs

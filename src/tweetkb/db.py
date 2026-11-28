@@ -1080,8 +1080,9 @@ class Store:
             raise ValueError(f"Unknown category: {slug!r}")
         if not row["is_custom"]:
             raise ValueError(f"Category {slug!r} is built in and cannot be removed")
-        self.conn.execute("DELETE FROM categories WHERE slug = ?", (row["slug"],))
-        self._commit()
+        with self.transaction():
+            self.conn.execute("DELETE FROM classifications WHERE category_slug = ?", (row["slug"],))
+            self.conn.execute("DELETE FROM categories WHERE slug = ?", (row["slug"],))
 
     def get_clusters(self, *, active_only: bool = True) -> list[sqlite3.Row]:
         if active_only:

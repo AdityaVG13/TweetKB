@@ -296,9 +296,15 @@ class ReviewServer:
                             keywords=list(keywords),
                             domains=dict(domains),
                         )
+                        from .analyzer import run_analysis
+
+                        run_analysis(store, stage="classify", changed_only=False)
                         self._json({"ok": True, "slug": slug})
                     elif action == "remove":
                         store.remove_custom_category(str(data.get("slug") or ""))
+                        from .analyzer import run_analysis
+
+                        run_analysis(store, stage="classify", changed_only=False)
                         self._json({"ok": True})
                     else:
                         self._json({"error": "unknown action"}, status=400)
