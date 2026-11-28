@@ -117,7 +117,12 @@ def test_review_server_rejects_cross_origin_posts(store, review_port):
         },
     )
     assert status == 200
-    assert json.loads(raw) == {"ok": True}
+    resp = json.loads(raw)
+    assert resp["ok"] is True
+    assert resp["bookmark"]["id"] == bookmark_id
+    assert not resp["bookmark"]["needs_review"]
+    assert resp["bookmark"]["review_note"] == "checked"
+    assert "needs_review" in resp["stats"]
     row = store.get_bookmark(bookmark_id)
     assert not row["needs_review"]
     assert row["review_note"] == "checked"

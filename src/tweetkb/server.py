@@ -263,8 +263,10 @@ class ReviewServer:
                         confidence=target["confidence"],
                     )
                 store.set_review_fields(bookmark_id, needs_review, review_note)
+                payload = _bookmark_payload(store, store.get_bookmark(bookmark_id))
+                stats = store.stats()
                 store.close()
-                self._json({"ok": True})
+                self._json({"ok": True, "bookmark": payload, "stats": stats})
                 return
 
             def _read_json(self) -> dict:
@@ -459,7 +461,11 @@ a {{ color:#0f62fe; }}
 <script>
 let rows = [];
 let offset = 0;
+let total = 0;
 let selected = null;
+function renderList() {{
+  list.innerHTML = rows.map(r => `<div class="item" onclick="show(${{r.id}})" id="row-${{r.id}}"><strong>${{escapeHtml(r.summary || r.tweet_text.slice(0,90))}}</strong><div class="meta">@${{escapeHtml(r.author_handle || '')}} · ${{escapeHtml(r.category)}} · ${{Math.round(r.confidence*100)}}%</div></div>`).join('');
+}}
 async function load(append) {{
   if (!append) {{ offset = 0; rows = []; }}
   const p = new URLSearchParams();
@@ -473,6 +479,7 @@ async function load(append) {{
   const data = await res.json();
   rows = append ? rows.concat(data.bookmarks) : data.bookmarks;
   offset = rows.length;
+  total = data.total ?? rows.length;
   if (data.categories) {{
     const current = category.value;
     category.innerHTML = '<option value="">All categories</option>' + Object.entries(data.categories).map(([k, v]) => `<option value="${{k}}">${{escapeHtml(v)}}</option>`).join('');
@@ -481,9 +488,9 @@ async function load(append) {{
   if (data.custom_categories) {{
     document.getElementById('catlist').innerHTML = data.custom_categories.map(k => `<span class="pill">${{escapeHtml(k)}} <a href="#" onclick="removeCategory('${{k}}');return false">remove</a></span>`).join(' ');
   }}
-  stats.textContent = `${{rows.length}} of ${{data.total}} shown, ${{data.stats.needs_review}} need review`;
+  stats.textContent = `${{rows.length}} of ${{total}} shown, ${{data.stats.needs_review}} need review`;
   more.style.display = data.has_more ? '' : 'none';
-  list.innerHTML = rows.map(r => `<div class="item" onclick="show(${{r.id}})" id="row-${{r.id}}"><strong>${{escapeHtml(r.summary || r.tweet_text.slice(0,90))}}</strong><div class="meta">@${{escapeHtml(r.author_handle || '')}} · ${{escapeHtml(r.category)}} · ${{Math.round(r.confidence*100)}}%</div></div>`).join('');
+  renderList();
 }}
 function show(id) {{
   selected = rows.find(r => r.id === id);
@@ -506,9 +513,19 @@ function show(id) {{
   </div>`;
 }}
 async function save(needsReview) {{
-  await fetch('/api/bookmarks/' + selected.id, {{method:'POST', headers:{{'content-type':'application/json'}}, body:JSON.stringify({{needs_review: needsReview, review_note: note.value}})}});
-  await load();
-  show(selected.id);
+  const res = await fetch('/api/bookmarks/' + selected.id, {{method:'POST', headers:{{'content-type':'application/json'}}, body:JSON.stringify({{needs_review: needsReview, review_note: note.value}})}});
+  const data = await res.json();
+  const updated = data.bookmark;
+  const idx = rows.findIndex(r => r.id === updated.id);
+  const visible = (review.value === '' || (review.value === '1') === !!updated.needs_review)
+    && (category.value === '' || updated.category === category.value);
+  if (idx >= 0) {{
+    if (visible) rows[idx] = updated; else {{ rows.splice(idx, 1); total -= 1; }}
+  }}
+  if (data.stats) stats.textContent = `${{rows.length}} of ${{total}} shown, ${{data.stats.needs_review}} need review`;
+  renderList();
+  if (visible) show(updated.id);
+  else detail.innerHTML = '<div class="panel">Saved. It left the current filter.</div>';
 }}
 function escapeHtml(s) {{ return String(s || '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c])); }}
 async function addCategory() {{
