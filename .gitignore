@@ -38,4 +38,4 @@ search-eval*.json
 sketches/
 tests/artifacts/
 .skill-loop-progress.md
-
+.module-coupling-topology/
